@@ -338,9 +338,10 @@
     lastFriendsFetchAt = now;
     try {
       var changed = await client.fetchFriendRequests();
+      warnUnreadable();
       if (changed) renderFriends();
       else if (currentView === 'list') renderFriends();
-    } catch (e) {}
+    } catch (e) { warnIdentityStale(e); }
   }
 
   // ---------- Bulle vocale façon WhatsApp ----------
@@ -825,6 +826,28 @@
     }
   }
   var keyChangeDeclined = {};
+  var identityStaleWarned = false;
+  var unreadableWarned = {};
+  function warnIdentityStale(e) {
+    if (e && e.identityStale && !identityStaleWarned) {
+      identityStaleWarned = true;
+      toast(e.message);
+      return true;
+    }
+    return false;
+  }
+  function warnUnreadable() {
+    var list = client.drainUnreadablePrompts
+      ? client.drainUnreadablePrompts() : [];
+    list.forEach(function (pseudo) {
+      if (unreadableWarned[pseudo]) return;
+      unreadableWarned[pseudo] = true;
+      toast('Un message de @' + pseudo + ' est illisible et '
+        + 'gardé en attente (il s\'est sûrement reconnecté sur '
+        + 'un autre appareil). Demande-lui de se reconnecter '
+        + 'sur son téléphone puis de renvoyer.');
+    });
+  }
   async function receiveInner(showErrors) {
     var before = {};
     client.loadConvs().forEach(function (c) {
@@ -845,6 +868,7 @@
         if (currentView === 'chat') renderChat();
       }
       notifyNewMessages(changed, before, isFirstReceive);
+      warnUnreadable();
       fetchFriendsThrottled();
       var keyPrompts = client.drainKeyChangedPrompts
         ? client.drainKeyChangedPrompts() : [];
@@ -868,6 +892,7 @@
       if (changed.length) maybeSendSeen();
       return true;
     } catch (e) {
+      if (warnIdentityStale(e)) return false;
       if (e.keyChanged) {
         if (keyChangeDeclined[e.keyChanged]) return false;
         if (confirm('La clé de sécurité de @' + e.keyChanged
@@ -897,7 +922,7 @@
         await client.sendMessage(pending[i].pseudo, pending[i].msg.id,
           pending[i].msg.body, pending[i].msg.date);
         client.markSent(pending[i].pseudo, pending[i].msg.id);
-      } catch (e) { /* on réessaiera au prochain passage */ }
+      } catch (e) { warnIdentityStale(e); /* reste en attente */ }
     }
     // Médias en attente : renvoyer morceaux + manifeste (même id et
     // même date, les morceaux déjà déposés sont simplement écrasés).

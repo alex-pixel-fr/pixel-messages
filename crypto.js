@@ -537,6 +537,39 @@
       return id ? id.pseudo : null;
     }
     function identity() { return loadJson('pm_identity', null); }
+    // 3.0 cause racine des pertes silencieuses : se reconnecter
+    // avec le meme pseudo sur un autre appareil fait tourner la
+    // cle dans l'annuaire. L'ancien appareil garde une identite
+    // perimee : ses envois sont signes avec l'ancienne cle
+    // (rejetes en silence chez l'autre) et il ne peut pas lire
+    // ce qui est chiffre pour la nouvelle cle (jete+acquitte).
+    // On verifie donc AVANT envoi/reception/amis : identite
+    // perimee = erreur claire, rien n'est envoye, rien n'est
+    // acquitte ni purge, le message reste en attente.
+    async function assertOwnIdentityCurrent() {
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      var entry = await getJson('dir/' + me);
+      if (entry == null) return; // annuaire muet : reessai plus tard
+      var movedTo = typeof entry.movedTo === 'string'
+        ? normalizePseudo(entry.movedTo) : '';
+      if (movedTo && movedTo !== me) {
+        var e1 = WifiError('Ton pseudo a changé pour @' + movedTo
+          + '. Déconnecte-toi puis reconnecte-toi ici avec @'
+          + movedTo + ' et ton code secret : rien n\'a été envoyé.');
+        e1.identityStale = true;
+        throw e1;
+      }
+      if (!identity() || entry.pub !== identity().pub) {
+        var e2 = WifiError('Ce téléphone n\'est plus connecté à @'
+          + me + ' : tu t\'es reconnecté avec ce pseudo sur un '
+          + 'autre appareil. Déconnecte-toi puis reconnecte-toi '
+          + 'ici avec ton code secret. Rien n\'a été envoyé, '
+          + 'tes messages restent en attente.');
+        e2.identityStale = true;
+        throw e2;
+      }
+    }
 
     // ---------- Profils (cache local) ----------
     // Mon profil : pm_my_profile {name, avatar}. Contact :
@@ -545,6 +578,17 @@
     var profileWriteGen = 0; // évite qu'une synchro lente écrase un choix frais
     var receiptUpdates = []; // pseudos dont un Vu vient d'arriver
     var keyChangedPrompts = []; // 2.9 : cles changees a proposer
+    var unreadablePrompts = []; // 3.0 : illisibles gardes en attente
+    function queueUnreadablePrompt(pseudo) {
+      if (pseudo && unreadablePrompts.indexOf(pseudo) < 0) {
+        unreadablePrompts.push(pseudo);
+      }
+    }
+    function drainUnreadablePrompts() {
+      var out = unreadablePrompts;
+      unreadablePrompts = [];
+      return out;
+    }
     function queueKeyChangedPrompt(pseudo) {
       if (pseudo && keyChangedPrompts.indexOf(pseudo) < 0) {
         keyChangedPrompts.push(pseudo);
@@ -1157,6 +1201,7 @@
     async function sendMessage(to, id, text, date, control) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      await assertOwnIdentityCurrent();
       var recipient = await resolveRecipient(to);
       var dest = recipient.dest;
       var sealed = await seal(text, recipient.pub, identity().priv,
@@ -1246,6 +1291,7 @@
       if (!data || data.length < 1 || data.length > MEDIA_MAX_BYTES) {
         throw WifiError('Fichier trop gros pour la messagerie Wi-Fi (240 Ko max après compression).');
       }
+      await assertOwnIdentityCurrent();
       var recipient = await resolveRecipient(to);
       var dest = recipient.dest;
       var encoded = b64(data);
@@ -1311,6 +1357,7 @@
       var changed = [];
       var me = myPseudo();
       if (!me) return changed;
+      await assertOwnIdentityCurrent();
       cleanupUnreadablePlaceholders().forEach(function (pseudo) {
         if (changed.indexOf(pseudo) < 0) changed.push(pseudo);
       });
@@ -1418,13 +1465,28 @@
               // Vrai message gardé en attente sans bloquer les
               // suivants ; accusé de contrôle jeté et acquitté.
               queueKeyChangedPrompt(e.keyChanged);
+              var kcIds = loadJson('pm_unreadable_kc', []);
+              if (kcIds.indexOf(m.id) < 0) {
+                kcIds.push(m.id);
+                saveJson('pm_unreadable_kc', kcIds.slice(-100));
+              }
               processed = isControl;
             } else if (e.name === 'WifiError') {
               processed = false; // réseau/annuaire : réessai
-            } else {
-              // Illisible définitivement : jeté et acquitté en
-              // silence, aucune bulle, aucun accusé en retour.
+            } else if (isControl) {
+              // Accuse illisible : jete et acquitte en silence,
+              // jamais de bulle ni de reponse (anti-boucle 2.9).
               processed = true;
+            } else {
+              // Vrai message illisible : GARDE en attente, jamais
+              // acquitte ni jete en silence, interface prevenu.
+              // Exception : deja vu en attente de changement de
+              // cle puis toujours illisible apres acceptation =
+              // definitivement illisible, acquitte (avec alerte,
+              // pas en silence) pour ne pas bloquer la boite.
+              queueUnreadablePrompt(m.from);
+              var kcSeen = loadJson('pm_unreadable_kc', []);
+              processed = kcSeen.indexOf(m.id) >= 0;
             }
           }
           if (processed) {
@@ -1610,6 +1672,7 @@
     async function sendFriendEnvelope(to, type) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      await assertOwnIdentityCurrent();
       var resolved = await resolveDestination(to);
       if (!resolved.entry) {
         throw WifiError('Le pseudo @' + to + ' n\'existe pas encore. '
@@ -1724,6 +1787,7 @@
     async function fetchFriendRequests() {
       var me = myPseudo();
       if (!me) return false;
+      await assertOwnIdentityCurrent();
       var changed = false;
       var boxes = [me].concat(myOldPseudos());
       for (var b = 0; b < boxes.length; b++) {
@@ -1760,6 +1824,10 @@
                 aad(from, to, 'friend-' + id, date));
               plain = JSON.parse(text);
             } catch (invalid) {
+              // Illisible (expediteur perime...) : enveloppe
+              // GARDEE, jamais purgee en silence.
+              queueUnreadablePrompt(from);
+              kept.push(e);
               continue;
             }
             if (plain.from !== from || plain.to !== to) continue;
@@ -1837,6 +1905,8 @@
       sendSeen: sendSeen,
       drainReceiptUpdates: drainReceiptUpdates,
       drainKeyChangedPrompts: drainKeyChangedPrompts,
+      drainUnreadablePrompts: drainUnreadablePrompts,
+      assertOwnIdentityCurrent: assertOwnIdentityCurrent,
       cleanupUnreadablePlaceholders: cleanupUnreadablePlaceholders,
       refreshDirectoryIfNeeded: refreshDirectoryIfNeeded,
       loadConvs: loadConvs,
