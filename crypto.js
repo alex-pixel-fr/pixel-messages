@@ -814,6 +814,17 @@ function queueNewFriendPrompt(pseudo) {
         avatar: cleanAvatar(avatar)
       });
     }
+    // Nom personnalise juste pour moi, sur cet appareil
+    // seulement : jamais envoye au serveur.
+    function customNameFor(pseudo) {
+      return cleanDisplayName(storage.get('pm_custom_name_' + pseudo));
+    }
+    function setCustomName(pseudo, raw) {
+      var name = cleanDisplayName(raw);
+      if (name) storage.set('pm_custom_name_' + pseudo, name);
+      else clearKey('pm_custom_name_' + pseudo);
+      return name;
+    }
     function contactProfile(pseudo) {
       var p = loadJson('pm_profile_' + pseudo, null);
       if (!p) return { name: '', avatar: '', feat: 0, at: 0, phone: '' };
@@ -2780,6 +2791,8 @@ var devices = devicesFromEntry(entry);
       },
       myProfile: myProfile,
       contactProfile: contactProfile,
+      customNameFor: customNameFor,
+      setCustomName: setCustomName,
       refreshContactProfile: refreshContactProfile,
       syncMyProfileOnLaunch: syncMyProfileOnLaunch,
       setDisplayName: setDisplayName,

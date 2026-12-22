@@ -61,7 +61,8 @@
 
   // ---------- Profils 2.0 (nom d'affichage + photo) ----------
   function contactName(pseudo) {
-    return client.contactProfile(pseudo).name;
+    return client.customNameFor(pseudo)
+      || client.contactProfile(pseudo).name;
   }
   function displayId(pseudo) {
     return PM.displayId ? PM.displayId(pseudo) : ('@' + pseudo);
@@ -75,7 +76,7 @@
     var inner = profile.avatar
       ? '<img src="data:image/jpeg;base64,' + esc(profile.avatar)
         + '" alt="">'
-      : esc((profile.name || pseudo).charAt(0));
+      : esc((contactName(pseudo) || pseudo).charAt(0));
     return '<div class="avatar ' + (extraClass || '') + '">'
       + inner + '</div>';
   }
@@ -90,7 +91,7 @@
   function renderChatHeader() {
     if (!openPseudo) return;
     var profile = client.contactProfile(openPseudo);
-    $('title').textContent = profile.name || displayId(openPseudo);
+    $('title').textContent = contactName(openPseudo) || displayId(openPseudo);
     var alias = client.localAlias(openPseudo);
     var pseudoLabel = alias !== openPseudo
       ? displayId(openPseudo) + ' → ' + displayId(alias)
@@ -105,7 +106,7 @@
       : (alias !== openPseudo
         ? pseudoLabel + ' · Messagerie Wi-Fi / 4G'
         : 'Messagerie Wi-Fi / 4G');
-    fillAvatarEl($('chatAvatar'), profile.name, openPseudo,
+    fillAvatarEl($('chatAvatar'), contactName(openPseudo), openPseudo,
       profile.avatar);
   }
   function renderMyProfile() {
@@ -297,7 +298,7 @@
   var friendQuery = '';
   var lastFriendsFetchAt = 0;
   function friendRowHtml(f, subtitle) {
-    var label = f.name || displayId(f.pseudo);
+    var label = contactName(f.pseudo) || f.name || displayId(f.pseudo);
     var actions = '';
     if (f.state === 'incoming') {
       actions = '<button class="friend-btn" data-friend-action="accept"'
@@ -1248,8 +1249,11 @@
     show('chat');
     forceChatBottom = true;
     renderChat();
+    // Clavier ouvert direct, champ pret a ecrire. Focus
+    // synchrone dans le geste d'ouverture (exige par iOS).
+    $('composerText').focus();
     // Profil du contact (nom/photo/feat) en arrière-plan, throttlé.
-    client.refreshContactProfile(pseudo, false).then(function () {
+    client.refreshContactProfile(pseudo, true).then(function () {
       if (currentView === 'chat' && openPseudo === pseudo) {
         renderChatHeader();
       }
@@ -2060,6 +2064,54 @@ client.markSent(openPseudo, id);
     updateBadge();
     receive(false);
   });
+
+  var contactSheetPseudo = null;
+  var contactNamePressTimer = null;
+  function renderContactSheet() {
+    if (!contactSheetPseudo) return;
+    var pseudo = contactSheetPseudo;
+    var profile = client.contactProfile(pseudo);
+    var custom = client.customNameFor(pseudo);
+    fillAvatarEl($('contactAvatar'), contactName(pseudo), pseudo,
+      profile.avatar);
+    $('contactName').textContent = contactName(pseudo)
+      || displayId(pseudo);
+    $('contactPseudo').textContent = displayId(pseudo);
+    var showOriginal = custom && profile.name
+      && custom !== profile.name;
+    $('contactOriginal').textContent = showOriginal
+      ? 'Nom de profil : ' + profile.name : '';
+    $('contactOriginal').classList.toggle('hidden', !showOriginal);
+    var phone = client.shownPhoneFor(pseudo)
+      || (PM.isPhoneId(pseudo) ? pseudo : '');
+    $('contactPhone').textContent = phone
+      ? 'Numéro : ' + PM.formatPhone(phone) : '';
+    $('contactPhone').classList.toggle('hidden', !phone);
+  }
+  function openContactSheet() {
+    if (!openPseudo) return;
+    contactSheetPseudo = openPseudo;
+    $('customNameBox').classList.add('hidden');
+    renderContactSheet();
+    $('contactOverlay').classList.remove('hidden');
+    client.refreshContactProfile(contactSheetPseudo, true)
+      .then(function () {
+        renderContactSheet();
+        renderChatHeader();
+      }).catch(function () {});
+  }
+  function closeContactSheet() {
+    $('contactOverlay').classList.add('hidden');
+    contactSheetPseudo = null;
+    if (currentView === 'chat') $('composerText').focus();
+  }
+  function showCustomNameEditor() {
+    if (!contactSheetPseudo) return;
+    $('customNameInput').value =
+      client.customNameFor(contactSheetPseudo);
+    $('customNameBox').classList.remove('hidden');
+    $('customNameInput').focus();
+  }
   function openSettings() {
     $('myPseudoInfo').textContent = client.myPseudo()
       ? 'Ton compte : ' + displayId(client.myPseudo()) : '';
@@ -2067,7 +2119,37 @@ client.markSent(openPseudo, id);
     updateNotifUi();
     show('info');
   }
-  $('infoBtn').addEventListener('click', openSettings);
+  $('infoBtn').addEventListener('click', openContactSheet);
+  $('contactClose').addEventListener('click', closeContactSheet);
+  $('contactOverlay').addEventListener('click', function (e) {
+    if (e.target === $('contactOverlay')) closeContactSheet();
+  });
+  $('contactName').addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+    clearTimeout(contactNamePressTimer);
+    contactNamePressTimer = setTimeout(showCustomNameEditor, 1000);
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(function (ev) {
+    $('contactName').addEventListener(ev, function () {
+      clearTimeout(contactNamePressTimer);
+    });
+  });
+  $('contactName').addEventListener('contextmenu', function (e) {
+    e.preventDefault();
+  });
+  $('customNameCancel').addEventListener('click', function () {
+    $('customNameBox').classList.add('hidden');
+  });
+  $('customNameSave').addEventListener('click', function () {
+    if (!contactSheetPseudo) return;
+    client.setCustomName(contactSheetPseudo,
+      $('customNameInput').value);
+    $('customNameBox').classList.add('hidden');
+    renderContactSheet();
+    renderChatHeader();
+    renderList();
+    toast('Nom personnalisé enregistré juste pour toi.');
+  });
   $('callBtn').addEventListener('click', function () {
     toast('Appel audio en direct impossible sans serveur d\'appel. '
       + 'Envoie un message vocal avec le micro.', 6000);
