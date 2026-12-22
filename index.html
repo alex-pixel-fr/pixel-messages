@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Pixel Messages</title>
-<meta name="description" content="Messagerie Wi-Fi/4G par pseudo @, compatible Pixel Messages Android.">
+<meta name="description" content="Messagerie Wi-Fi/4G par pseudo @ ou numéro de téléphone, compatible Pixel Messages Android.">
 <meta name="theme-color" content="#0b57d0">
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -44,16 +44,29 @@
     <div class="hero">
       <img src="icon-192.png" alt="" width="84" height="84">
       <h1>Messagerie Wi-Fi / 4G</h1>
-      <p>Discute par pseudo <strong>@…</strong> avec les personnes qui ont
-      Pixel Messages, sur Android ou iPhone. Pas de numéro de téléphone,
-      messages chiffrés de bout en bout.</p>
+      <p>Discute par pseudo <strong>@…</strong> ou par numéro de
+      téléphone avec les personnes qui ont Pixel Messages, sur
+      Android ou iPhone. Messages chiffrés de bout en bout.</p>
     </div>
     <div id="createBox" class="card">
-      <h2>Crée ton pseudo</h2>
-      <label>Ton pseudo
-        <input id="createPseudo" type="text" placeholder="@ton.pseudo"
+      <h2>Crée ton compte</h2>
+      <label>Ton pseudo OU ton numéro de téléphone
+        <input id="createPseudo" type="text"
+          placeholder="@ton.pseudo ou 06 12 34 56 78"
           autocapitalize="none" autocorrect="off" autocomplete="off">
       </label>
+      <p class="hint"><strong>Si tu choisis ton numéro :</strong>
+      toute personne qui connaît ton numéro pourra te trouver et
+      t'écrire sur Pixel Messages. Avec un pseudo @, seules les
+      personnes qui connaissent ton pseudo peuvent te trouver.</p>
+      <label class="check-label">
+        <input id="createShowPhone" type="checkbox">
+        Afficher mon numéro sur mon profil (optionnel)
+      </label>
+      <p class="hint">Case décochée (par défaut) : ton numéro
+      n'est pas affiché sur ton profil. Ça n'empêche pas les
+      personnes qui connaissent déjà ton numéro de te trouver
+      et de t'écrire si tu t'inscris avec lui.</p>
       <label>Nom d'affichage (optionnel)
         <input id="createName" type="text" placeholder="Ton prénom par exemple"
           maxlength="40" autocomplete="off">
@@ -66,26 +79,30 @@
         <input id="createCode2" type="password" inputmode="numeric"
           placeholder="••••••" autocomplete="new-password">
       </label>
-      <p class="hint">Le code secret sert à te reconnecter avec ton pseudo
-      sur un autre téléphone. Ne le donne à personne.</p>
-      <button id="createBtn" class="primary">Créer mon pseudo</button>
-      <button id="showLoginBtn" class="link">J'ai déjà un pseudo</button>
+      <p class="hint">Le code secret sert à te reconnecter avec ton
+      pseudo ou ton numéro sur un autre appareil : cet appareil
+      sera ajouté à ton compte, les autres resteront connectés.
+      Ne le donne à personne.</p>
+      <button id="createBtn" class="primary">Créer mon compte</button>
+      <button id="showLoginBtn" class="link">J'ai déjà un compte</button>
     </div>
     <div id="loginBox" class="card hidden">
       <h2>Se reconnecter</h2>
-      <label>Ton pseudo
-        <input id="loginPseudo" type="text" placeholder="@ton.pseudo"
+      <label>Ton pseudo ou ton numéro de téléphone
+        <input id="loginPseudo" type="text"
+          placeholder="@ton.pseudo ou 06 12 34 56 78"
           autocapitalize="none" autocorrect="off" autocomplete="off">
       </label>
       <label>Code secret
         <input id="loginCode" type="password" inputmode="numeric"
           placeholder="••••••" autocomplete="current-password">
       </label>
-      <p class="hint">Attention : te reconnecter ici remplace la clé de ton
-      pseudo. Les messages non lus envoyés à ton ancien téléphone
-      deviendront illisibles, et l'historique reste sur l'ancien téléphone.</p>
+      <p class="hint">Te connecter ici ajoute cet iPhone à ton
+      compte : tes autres appareils restent connectés et gardent
+      leur historique. Les nouveaux messages arriveront sur
+      chaque appareil connecté.</p>
       <button id="loginBtn" class="primary">Se connecter</button>
-      <button id="showCreateBtn" class="link">Créer un nouveau pseudo</button>
+      <button id="showCreateBtn" class="link">Créer un nouveau compte</button>
     </div>
   </section>
 
@@ -97,7 +114,8 @@
     </nav>
     <div id="emptyList" class="empty hidden">
       <p>Aucune discussion pour le moment.</p>
-      <p>Touche <strong>Nouveau</strong> et rentre le pseudo @ de la personne.</p>
+      <p>Touche <strong>Nouveau</strong> et rentre le pseudo @ ou le
+      numéro de téléphone de la personne.</p>
     </div>
     <ul id="convList"></ul>
     <button id="newBtn" class="fab">&#9998;&nbsp; Nouveau</button>
@@ -111,8 +129,9 @@
     </nav>
     <div class="card">
       <h2>Rechercher un profil</h2>
-      <label>@pseudo ou nom
-        <input id="friendSearch" type="text" placeholder="@pseudo ou prénom"
+      <label>@pseudo, nom ou numéro de téléphone
+        <input id="friendSearch" type="text"
+          placeholder="@pseudo, prénom ou 06 12 34 56 78"
           autocapitalize="none" autocorrect="off" autocomplete="off">
       </label>
       <button id="friendSearchBtn" class="primary" type="button">Chercher</button>
@@ -136,12 +155,13 @@
   <section id="viewNew" class="view hidden">
     <div class="card">
       <h2>Nouvelle discussion Wi-Fi</h2>
-      <label>Pseudo de la personne à contacter
-        <input id="contactPseudo" type="text" placeholder="@pseudo"
+      <label>Pseudo ou numéro de la personne à contacter
+        <input id="contactPseudo" type="text"
+          placeholder="@pseudo ou 06 12 34 56 78"
           autocapitalize="none" autocorrect="off" autocomplete="off">
       </label>
       <p class="hint">La personne doit avoir Pixel Messages (Android ou
-      iPhone) et son propre pseudo.</p>
+      iPhone) et son propre compte (pseudo ou numéro).</p>
       <button id="startChatBtn" class="primary">Discuter</button>
     </div>
   </section>
@@ -195,6 +215,28 @@
       personnes qui connaissent ton pseudo. La photo est réduite en
       petite vignette carrée avant l'envoi.</p>
     </div>
+    <div class="card" id="phoneCard">
+      <h2>Mon numéro de téléphone</h2>
+      <p id="phoneStatus" class="hint"></p>
+      <label>Numéro à lier à mon pseudo
+        <input id="phoneInput" type="text"
+          placeholder="06 12 34 56 78 ou +33 6 12 34 56 78"
+          autocapitalize="none" autocorrect="off" autocomplete="off"
+          inputmode="tel">
+      </label>
+      <label class="check-label">
+        <input id="phoneShow" type="checkbox">
+        Afficher mon numéro sur mon profil
+      </label>
+      <p class="hint"><strong>Attention :</strong> dès que ton
+      numéro est lié, toute personne qui connaît ton numéro peut
+      te trouver et t'écrire sur Pixel Messages, même si la case
+      d'affichage est décochée. La case contrôle seulement si le
+      numéro est affiché sur ton profil. Sans la case, il n'est
+      pas affiché.</p>
+      <button id="linkPhoneBtn" class="primary" type="button">Lier mon numéro</button>
+      <button id="unlinkPhoneBtn" class="link hidden" type="button">Retirer mon numéro</button>
+    </div>
     <div class="card" id="changePseudoCard">
       <h2>Changer mon pseudo @</h2>
       <label>Nouveau pseudo
@@ -234,10 +276,14 @@
     </div>
     <div class="card" id="logoutCard">
       <h2>Se déconnecter</h2>
-      <p class="hint">Tu pourras te reconnecter avec ton pseudo et ton
-      code secret. L'historique reste sur cet iPhone. Attention :
-      les messages non lus chiffrés pour ta clé actuelle deviendront
-      illisibles après la reconnexion.</p>
+      <p class="hint">La déconnexion retire seulement cet iPhone
+      de ton compte : tes autres appareils restent connectés.
+      L'historique reste sur cet iPhone. Tu pourras te
+      reconnecter ici avec ton pseudo ou ton numéro et ton code
+      secret ; cet iPhone sera alors réajouté à ton compte. Les
+      messages non lus destinés à cet iPhone deviendront
+      illisibles après la reconnexion, mais tes autres appareils
+      garderont les leurs.</p>
       <button id="logoutBtn" class="danger" type="button">Se déconnecter</button>
     </div>
     <div class="card">
@@ -275,10 +321,12 @@
         <li>Texte, photos et messages vocaux, chiffrés de bout en bout.
         Photo réduite à 1024 px maximum (environ 200 Ko), vocal de
         60 secondes maximum.</li>
-        <li>Un vocal envoyé depuis Android ne se lit pas sur
-        iPhone (format AMR non lu par Safari, bouton désactivé dans
-        la bulle) ; un vocal enregistré
-        ici part au format du navigateur (MP4/AAC le plus souvent).
+        <li>Un ancien vocal Android au format AMR se lit ici :
+        touche le bouton Lire de la bulle, il est converti sur
+        l'iPhone au moment de la lecture. Les nouveaux vocaux
+        Android (AAC/MP4) se lisent directement. Un vocal
+        enregistré ici part au format du navigateur (MP4/AAC le
+        plus souvent).
         Pour enregistrer : appuie longtemps sur le micro, relâche
         pour envoyer, glisse vers le haut pendant l'appui pour
         annuler. Un appui court garde les boutons Annuler / Envoyer.</li>
@@ -303,13 +351,16 @@
         (engrenage) : historique et clés inchangés, ancien pseudo
         non réutilisable, les contacts à jour qui écrivent à
         l'ancien arrivent sur le nouveau. Préviens tes contacts.</li>
-        <li>Se déconnecter (Paramètres) efface ta session sur cet
-        iPhone mais garde l'historique ; reconnexion avec ton
-        pseudo et ton code secret, les non-lus chiffrés pour
-        l'ancienne clé deviennent illisibles.</li>
+        <li>Se déconnecter (Paramètres) retire seulement cet
+        iPhone de ton compte et garde l'historique ; tes autres
+        appareils restent connectés. Reconnexion avec ton pseudo
+        ou ton numéro et ton code secret : cet iPhone est réajouté.</li>
+        <li>Ton compte peut être connecté sur plusieurs appareils
+        à la fois : les nouveaux messages et tes messages envoyés
+        arrivent sur chacun.</li>
         <li>Ton pseudo et tes discussions sont gardés sur cet iPhone.
         Si tu effaces les données de Safari, tu devras te reconnecter
-        avec ton pseudo et ton code secret.</li>
+        avec ton pseudo ou ton numéro et ton code secret.</li>
       </ul>
       <p id="myPseudoInfo" class="hint"></p>
     </div>
