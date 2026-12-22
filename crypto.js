@@ -1,12 +1,21 @@
 // Messagerie Wi-Fi/4G Pixel Messages — version web (iPhone PWA).
 // Même backend MantleDB dédié, même protocole et même chiffrement que
 // l'appli Android (~/workspace/pixel-sms, Wifi.java + Crypto.java) :
-//   dir/<pseudo>    annuaire {v,salt,hash,iter,pub,created}
+//   dir/<pseudo>    annuaire {v,salt,hash,iter,pub,created,
+//                     name?,avatar?,feat?} (2.0 : nom d'affichage
+//                     40 car. max, avatar JPEG base64 sans préfixe
+//                     data: ~96px / 20000 car. max, feat:2 =
+//                     comprend les accusés Vu SEEN1 ; les anciens
+//                     clients ignorent ces champs)
 //   inbox/<pseudo>  boîte {v,msgs:[{id,from,to,date,wk,iv,ct,mac,sig}]}
-//   ack/<pseudo>    {ids:[...]}
+//   ack/<pseudo>    {ids:[...]} (accusé Reçu)
 //   media/<dest>/<id>/<i>  morceaux MEDIA1 chiffrés (voir sendMedia)
 // Manifeste média (texte chiffré, boîte normale) :
 //   \u0001MEDIA1|<photo|voice>|<id>|<morceaux>|<octets>|<durée s>
+// Accusé Vu (texte chiffré, boîte normale, id propre aléatoire) :
+//   \u0001SEEN1|<id du dernier message vu>|<date ms du message vu>
+//   Envoyé seulement si dir/<contact>.feat >= 2, sinon l'ancienne
+//   version afficherait le texte de contrôle comme un message.
 // Chiffrement : RSA 2048, clé de session 64 octets chiffrée en
 // RSA PKCS#1 v1.5, AES-128-CBC, HMAC-SHA256, signature SHA256withRSA,
 // code secret en PBKDF2-HMAC-SHA256 (60 000 itérations).
@@ -30,6 +39,11 @@
   var MEDIA_CHUNK_CHARS = 40000;
   var MEDIA_MAX_CHUNKS = 8;
   var MEDIA_MAX_BYTES = 240 * 1024;
+  // Protocole 2.0 (identique à Android 2.0).
+  var FEAT = 2;
+  var DISPLAY_NAME_MAX = 40;
+  var AVATAR_MAX_B64 = 20000;
+  var PROFILE_REFRESH_MS = 60000; // throttle GET dir/<contact>
 
   function WifiError(message) {
     var e = new Error(message);
@@ -338,6 +352,44 @@
   function mediaPreview(kind) {
     return kind === 'photo' ? 'Photo' : 'Message vocal';
   }
+
+  // ---------- Profil 2.0 : nom, avatar, feat, accusé Vu ----------
+  function cleanDisplayName(name) {
+    if (typeof name !== 'string') return '';
+    // Une ligne, 40 caractères max (même borne qu'Android).
+    return name.replace(/[\u0000-\u001f\u007f]/g, ' ')
+      .replace(/\s+/g, ' ').trim().substring(0, DISPLAY_NAME_MAX).trim();
+  }
+  // Avatar valide : JPEG base64 sans préfixe data:, 20000 car. max.
+  // Retourne la chaîne nettoyée ou '' si invalide/absente.
+  function cleanAvatar(avatar) {
+    if (typeof avatar !== 'string') return '';
+    var a = avatar.replace(/\s/g, '');
+    if (!a || a.length > AVATAR_MAX_B64) return '';
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(a)) return '';
+    if (a.indexOf('/9j/') !== 0) return ''; // en-tête JPEG FF D8 FF
+    return a;
+  }
+  function profileFromEntry(entry) {
+    entry = entry || {};
+    var feat = parseInt(entry.feat, 10);
+    return {
+      name: cleanDisplayName(entry.name),
+      avatar: cleanAvatar(entry.avatar),
+      feat: (feat > 0) ? feat : 0
+    };
+  }
+  // Accusé Vu : null si ce n'est pas un SEEN1, sinon {id, date}
+  // (ou {invalid:true} si la forme est mauvaise : jamais affiché).
+  function parseSeen(text) {
+    if (typeof text !== 'string' || text.indexOf('\u0001SEEN1|') !== 0) {
+      return null;
+    }
+    var p = text.split('|');
+    var date = parseInt(p[2], 10);
+    if (p.length < 3 || !p[1] || !(date > 0)) return { invalid: true };
+    return { id: p[1], date: date };
+  }
   // Type MIME deviné depuis l'en-tête du fichier réassemblé : le
   // manifeste MEDIA1 ne transporte pas le format. Photo Android =
   // JPEG, vocal Android = AMR ; vocal iPhone (MediaRecorder) =
@@ -430,6 +482,42 @@
     }
     function identity() { return loadJson('pm_identity', null); }
 
+    // ---------- Profils (cache local) ----------
+    // Mon profil : pm_my_profile {name, avatar}. Contact :
+    // pm_profile_<pseudo> {name, avatar, feat, at} (at = dernier
+    // GET dir, pour le throttle de rafraîchissement).
+    var profileWriteGen = 0; // évite qu'une synchro lente écrase un choix frais
+    var receiptUpdates = []; // pseudos dont un Vu vient d'arriver
+    function myProfile() {
+      var p = loadJson('pm_my_profile', null) || {};
+      return {
+        name: cleanDisplayName(p.name),
+        avatar: cleanAvatar(p.avatar)
+      };
+    }
+    function saveMyProfile(name, avatar) {
+      saveJson('pm_my_profile', {
+        name: cleanDisplayName(name),
+        avatar: cleanAvatar(avatar)
+      });
+    }
+    function contactProfile(pseudo) {
+      var p = loadJson('pm_profile_' + pseudo, null);
+      if (!p) return { name: '', avatar: '', feat: 0, at: 0 };
+      return {
+        name: cleanDisplayName(p.name),
+        avatar: cleanAvatar(p.avatar),
+        feat: (parseInt(p.feat, 10) > 0) ? parseInt(p.feat, 10) : 0,
+        at: parseInt(p.at, 10) || 0
+      };
+    }
+    function cacheContactProfile(pseudo, entry) {
+      var profile = profileFromEntry(entry);
+      profile.at = Date.now();
+      saveJson('pm_profile_' + pseudo, profile);
+      return profile;
+    }
+
     async function pinKey(pseudo, pub) {
       var pins = loadJson('pm_pins', {});
       pins[pseudo] = await sha256Hex(pub);
@@ -441,7 +529,8 @@
       storage.set('pm_dir_refresh', String(Date.now()));
     }
 
-    async function register(pseudo, code) {
+    // displayName optionnel (40 car. max) ; feat:2 toujours écrit.
+    async function register(pseudo, code, displayName) {
       var existing = await getJson('dir/' + pseudo);
       if (existing != null) {
         throw WifiError('Le pseudo @' + pseudo + ' est déjà pris. Choisis-en un autre, ou connecte-toi avec ton code si c\'est le tien.');
@@ -451,8 +540,11 @@
       var hash = await pbkdf2(code, salt, PBKDF2_ITERATIONS);
       var entry = {
         v: 1, salt: b64(salt), hash: b64(hash),
-        iter: PBKDF2_ITERATIONS, pub: pair.pub, created: Date.now()
+        iter: PBKDF2_ITERATIONS, pub: pair.pub, created: Date.now(),
+        feat: FEAT
       };
+      var name = cleanDisplayName(displayName);
+      if (name) entry.name = name;
       await putJson('dir/' + pseudo, entry);
       var check = await getJson('dir/' + pseudo);
       if (check == null || check.pub !== pair.pub) {
@@ -460,6 +552,7 @@
       }
       try { await putJson('inbox/' + pseudo, { v: 1, msgs: [] }); } catch (e) {}
       saveIdentity(pseudo, pair);
+      saveMyProfile(name, '');
       await pinKey(pseudo, pair.pub);
     }
 
@@ -476,8 +569,12 @@
       var pair = await generateKeyPair();
       entry.pub = pair.pub;
       entry.rotated = Date.now();
+      entry.feat = FEAT;
       await putJson('dir/' + pseudo, entry);
       saveIdentity(pseudo, pair);
+      // Nom/avatar déjà sur le serveur : gardés en local.
+      var profile = profileFromEntry(entry);
+      saveMyProfile(profile.name, profile.avatar);
       await pinKey(pseudo, pair.pub);
     }
 
@@ -495,7 +592,100 @@
         throw err;
       }
       await pinKey(pseudo, pub);
+      cacheContactProfile(pseudo, entry);
       return pub;
+    }
+
+    // Rafraîchit nom/avatar/feat d'un contact (GET dir), throttlé :
+    // sans force, un cache de moins d'1 minute est rendu tel quel.
+    // Clé changée non acceptée : même erreur keyChanged que
+    // lookupPublicKey, et le profil n'est pas mis en cache.
+    async function refreshContactProfile(pseudo, force) {
+      var cached = contactProfile(pseudo);
+      if (!force && cached.at
+          && Date.now() - cached.at < PROFILE_REFRESH_MS) {
+        return cached;
+      }
+      var entry = await getJson('dir/' + pseudo);
+      if (entry == null) return cached;
+      var pub = entry.pub || '';
+      if (pub) {
+        var pins = loadJson('pm_pins', {});
+        var pinned = pins[pseudo] || '';
+        var fingerprint = await sha256Hex(pub);
+        if (pinned && pinned !== fingerprint) {
+          var err = WifiError('La clé de sécurité de @' + pseudo + ' a changé (nouveau téléphone ou réinstallation ?). Vérifie avec la personne avant de continuer.');
+          err.keyChanged = pseudo;
+          throw err;
+        }
+        await pinKey(pseudo, pub);
+      }
+      return cacheContactProfile(pseudo, entry);
+    }
+
+    // Au lancement avec une identité déjà présente : synchroniser
+    // name/avatar locaux depuis le serveur et s'assurer que
+    // dir/<moi> a feat:2 (seulement si la clé publique du serveur
+    // est bien la mienne). Best effort, ne bloque pas l'appli.
+    async function syncMyProfileOnLaunch() {
+      try {
+        var me = myPseudo();
+        if (!me) return null;
+        var gen = profileWriteGen;
+        var entry = await getJson('dir/' + me);
+        if (entry == null) return null;
+        if (!identity() || identity().pub !== entry.pub) return null;
+        if (gen !== profileWriteGen) return myProfile();
+        var profile = profileFromEntry(entry);
+        saveMyProfile(profile.name, profile.avatar);
+        if (!(parseInt(entry.feat, 10) >= FEAT)) {
+          entry.feat = FEAT;
+          await putJson('dir/' + me, entry);
+        }
+        return myProfile();
+      } catch (e) { return null; }
+    }
+
+    // Modifie mon entrée d'annuaire : GET, vérifie que pub est ma
+    // clé locale, applique mutate(entry), feat:2, PUT, cache local.
+    async function updateMyDirectory(mutate) {
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      var entry = await getJson('dir/' + me);
+      if (entry == null) {
+        throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton code secret.');
+      }
+      if (!identity() || entry.pub !== identity().pub) {
+        throw WifiError('La clé de @' + me + ' sur le serveur n\'est plus celle de ce téléphone (connexion sur un autre appareil ?). Reconnecte-toi ici avec ton code secret pour reprendre la main.');
+      }
+      mutate(entry);
+      entry.feat = FEAT;
+      profileWriteGen++;
+      await putJson('dir/' + me, entry);
+      var profile = profileFromEntry(entry);
+      saveMyProfile(profile.name, profile.avatar);
+      return myProfile();
+    }
+    async function setDisplayName(name) {
+      var clean = cleanDisplayName(name);
+      return updateMyDirectory(function (entry) {
+        if (clean) entry.name = clean; else delete entry.name;
+      });
+    }
+    // avatarB64 : JPEG base64 sans préfixe data:, 20000 car. max.
+    async function setAvatar(avatarB64) {
+      var clean = cleanAvatar(avatarB64);
+      if (!clean) {
+        throw WifiError('Photo de profil trop lourde ou illisible (vignette JPEG de 20 000 caractères base64 maximum).');
+      }
+      return updateMyDirectory(function (entry) {
+        entry.avatar = clean;
+      });
+    }
+    async function removeAvatar() {
+      return updateMyDirectory(function (entry) {
+        delete entry.avatar;
+      });
     }
 
     async function refreshDirectoryIfNeeded() {
@@ -507,6 +697,7 @@
         var entry = await getJson('dir/' + me);
         if (entry == null) return;
         if (identity().pub !== entry.pub) return;
+        entry.feat = FEAT; // ne jamais réécrire une entrée sans feat:2
         await putJson('dir/' + me, entry);
         storage.set('pm_dir_refresh', String(Date.now()));
       } catch (e) {}
@@ -566,6 +757,51 @@
       msgs.forEach(function (m) { if (m.id === id) m.pending = false; });
       saveJson('pm_thread_' + pseudo, msgs);
     }
+    // Accusés persistés dans l'historique local : delivered (Reçu,
+    // via ack/<contact>), seen (Vu, via SEEN1). Vu implique Reçu.
+    function markDelivered(pseudo, ids) {
+      if (!ids || !ids.length) return false;
+      var set = {};
+      ids.forEach(function (x) { set[x] = true; });
+      var msgs = loadThread(pseudo), changed = false;
+      msgs.forEach(function (m) {
+        if (m.mine && set[m.id] && !m.delivered) {
+          m.delivered = true;
+          m.pending = false;
+          changed = true;
+        }
+      });
+      if (changed) saveJson('pm_thread_' + pseudo, msgs);
+      return changed;
+    }
+    function markSeenUpTo(pseudo, dateMs) {
+      var msgs = loadThread(pseudo), changed = false;
+      msgs.forEach(function (m) {
+        if (m.mine && m.date <= dateMs && !m.seen) {
+          m.seen = true;
+          m.delivered = true;
+          m.pending = false;
+          changed = true;
+        }
+      });
+      if (changed) saveJson('pm_thread_' + pseudo, msgs);
+      return changed;
+    }
+    // Vérifie ack/<contact> et marque mes messages reçus.
+    // Retourne true si un statut a changé (à réafficher).
+    async function checkAcks(pseudo) {
+      var ack = await getJson('ack/' + pseudo);
+      if (!ack || !ack.ids) return false;
+      return markDelivered(pseudo, ack.ids);
+    }
+    // Pseudos dont un accusé Vu vient d'être reçu (à vider par
+    // l'interface pour réafficher la discussion ouverte, sans
+    // notification : ce n'est pas un nouveau message).
+    function drainReceiptUpdates() {
+      var out = receiptUpdates;
+      receiptUpdates = [];
+      return out;
+    }
     // Textes en attente uniquement : un média en attente se renvoie
     // par sendMedia (morceaux + manifeste), jamais comme texte.
     function pendingMessages() {
@@ -614,7 +850,10 @@
         var acked = {};
         try {
           var ack = await getJson('ack/' + to);
-          if (ack && ack.ids) ack.ids.forEach(function (x) { acked[x] = true; });
+          if (ack && ack.ids) {
+            ack.ids.forEach(function (x) { acked[x] = true; });
+            markDelivered(to, ack.ids); // accusé Reçu au passage
+          }
         } catch (e) {}
         var kept = [], alreadyThere = false;
         msgs.forEach(function (m) {
@@ -640,6 +879,31 @@
         if (present) return;
       }
       throw WifiError('Envoi impossible pour le moment, réessaie.');
+    }
+
+    // Accusé Vu SEEN1, chiffré comme un texte normal, id propre
+    // aléatoire. Envoyé seulement si le contact comprend le
+    // protocole 2.0 (dir feat >= 2, vérifié via lookup/dir et mis
+    // en cache) : un ancien client afficherait le texte de
+    // contrôle comme un message. Retourne true si envoyé, false
+    // si le contact est trop ancien (pas de Vu, seulement
+    // Envoyé/Reçu de son côté).
+    async function sendSeen(to, lastSeenId, lastSeenDate) {
+      var profile = contactProfile(to);
+      if (!profile.at
+          || Date.now() - profile.at >= PROFILE_REFRESH_MS) {
+        profile = await refreshContactProfile(to, false);
+      }
+      if (!(profile.feat >= FEAT)) return false;
+      var controlId = (typeof crypto !== 'undefined'
+          && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : 'seen-' + Date.now() + '-'
+          + Math.random().toString(36).slice(2)
+          + Math.random().toString(36).slice(2);
+      var body = '\u0001SEEN1|' + lastSeenId + '|' + lastSeenDate;
+      await sendMessage(to, controlId, body, Date.now());
+      return true;
     }
 
     // ---------- Médias chiffrés MEDIA1 (miroir de Wifi.java) ----------
@@ -742,7 +1006,19 @@
           var text = await open(m, identity().priv, senderPub,
             aad(m.from, me, m.id, m.date));
           var isOpen = m.from === openPseudo;
-          var manifest = parseMediaManifest(text);
+          var seenReceipt = parseSeen(text);
+          if (seenReceipt) {
+            // Accusé Vu : pas de bulle, pas de non-lu, pas de
+            // notification. Mes messages envoyés jusqu'à cette
+            // date passent Vu (et Reçu). Forme invalide : ignoré
+            // de la même façon, jamais affiché.
+            if (!seenReceipt.invalid
+                && markSeenUpTo(m.from, seenReceipt.date)
+                && receiptUpdates.indexOf(m.from) < 0) {
+              receiptUpdates.push(m.from);
+            }
+          } else {
+          var manifest = parseMediaManifest(text); // texte ou média
           if (manifest && !manifest.invalid) {
             // Manifeste MEDIA1 : télécharger les morceaux chiffrés,
             // réassembler, aperçu Photo / Message vocal. Échec
@@ -768,6 +1044,7 @@
             touchConv(m.from, text, m.date, isOpen ? 0 : 1, isOpen);
           }
           if (changed.indexOf(m.from) < 0) changed.push(m.from);
+          }
         } catch (e) {
           if (e.name === 'WifiError') throw e;
           addLocalMessage(m.from, m.id,
@@ -799,6 +1076,16 @@
       pseudoExists: async function (pseudo) {
         return (await getJson('dir/' + pseudo)) != null;
       },
+      myProfile: myProfile,
+      contactProfile: contactProfile,
+      refreshContactProfile: refreshContactProfile,
+      syncMyProfileOnLaunch: syncMyProfileOnLaunch,
+      setDisplayName: setDisplayName,
+      setAvatar: setAvatar,
+      removeAvatar: removeAvatar,
+      checkAcks: checkAcks,
+      sendSeen: sendSeen,
+      drainReceiptUpdates: drainReceiptUpdates,
       refreshDirectoryIfNeeded: refreshDirectoryIfNeeded,
       loadConvs: loadConvs,
       touchConv: touchConv,
@@ -826,6 +1113,12 @@
     MEDIA_MAX_CHUNKS: MEDIA_MAX_CHUNKS,
     MEDIA_MAX_BYTES: MEDIA_MAX_BYTES,
     parseMediaManifest: parseMediaManifest,
+    parseSeen: parseSeen,
+    cleanDisplayName: cleanDisplayName,
+    cleanAvatar: cleanAvatar,
+    FEAT: FEAT,
+    DISPLAY_NAME_MAX: DISPLAY_NAME_MAX,
+    AVATAR_MAX_B64: AVATAR_MAX_B64,
     mediaPreview: mediaPreview,
     mediaDataUrl: mediaDataUrl,
     dataUrlBytes: dataUrlBytes,

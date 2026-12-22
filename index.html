@@ -17,6 +17,7 @@
 <body>
 <header id="topbar">
   <button id="backBtn" class="icon-btn hidden" aria-label="Retour">&#8592;</button>
+  <div id="chatAvatar" class="avatar avatar-small hidden" aria-hidden="true"></div>
   <div id="titleWrap">
     <div id="title">Pixel Messages</div>
     <div id="subtitle"></div>
@@ -49,6 +50,10 @@
       <label>Ton pseudo
         <input id="createPseudo" type="text" placeholder="@ton.pseudo"
           autocapitalize="none" autocorrect="off" autocomplete="off">
+      </label>
+      <label>Nom d'affichage (optionnel)
+        <input id="createName" type="text" placeholder="Ton prénom par exemple"
+          maxlength="40" autocomplete="off">
       </label>
       <label>Code secret (6 chiffres ou plus, c'est mieux)
         <input id="createCode" type="password" inputmode="numeric"
@@ -112,7 +117,7 @@
     <div id="recordBar" class="hidden">
       <span id="recordDot"></span>
       <span id="recordTime">0:00</span>
-      <span class="record-hint">Enregistrement…</span>
+      <span id="recordHint" class="record-hint">Enregistrement…</span>
       <button id="recordCancelBtn" type="button">Annuler</button>
       <button id="recordSendBtn" type="button">Envoyer</button>
     </div>
@@ -122,7 +127,8 @@
       <button id="photoBtn" class="composer-btn" type="button"
         aria-label="Envoyer une photo">&#128247;</button>
       <button id="micBtn" class="composer-btn" type="button"
-        aria-label="Message vocal">&#127908;</button>
+        aria-label="Message vocal : appui long, relâcher pour envoyer, glisser vers le haut pour annuler"
+        title="Appui long : relâche pour envoyer, glisse vers le haut pour annuler">&#127908;</button>
       <input id="photoInput" type="file" accept="image/*" class="hidden">
       <textarea id="composerText" rows="1" maxlength="1000"
         placeholder="Message Wi-Fi…"></textarea>
@@ -132,6 +138,27 @@
 
   <!-- Informations / limites -->
   <section id="viewInfo" class="view hidden">
+    <div class="card">
+      <h2>Mon profil</h2>
+      <div class="profile-head">
+        <div id="myAvatar" class="avatar avatar-large" aria-hidden="true"></div>
+        <div class="profile-id">
+          <div id="myProfileName" class="conv-name"></div>
+          <div id="myProfilePseudo" class="hint"></div>
+        </div>
+      </div>
+      <label>Nom d'affichage (40 caractères max, vide = aucun)
+        <input id="profileName" type="text" placeholder="Ton prénom par exemple"
+          maxlength="40" autocomplete="off">
+      </label>
+      <button id="saveNameBtn" class="primary" type="button">Enregistrer le nom</button>
+      <button id="avatarBtn" class="link" type="button">Choisir / changer la photo de profil</button>
+      <input id="avatarInput" type="file" accept="image/*" class="hidden">
+      <button id="removeAvatarBtn" class="link hidden" type="button">Supprimer la photo de profil</button>
+      <p class="hint">Ton nom et ta photo sont visibles par les
+      personnes qui connaissent ton pseudo. La photo est réduite en
+      petite vignette carrée avant l'envoi.</p>
+    </div>
     <div class="card">
       <h2>Notifications</h2>
       <p id="notifStatus" class="hint">Vérification des notifications…</p>
@@ -169,7 +196,14 @@
         60 secondes maximum.</li>
         <li>Un vocal envoyé depuis Android peut ne pas se lire sur
         iPhone (format AMR non lu par Safari) ; un vocal enregistré
-        ici part au format du navigateur (MP4/AAC le plus souvent).</li>
+        ici part au format du navigateur (MP4/AAC le plus souvent).
+        Pour enregistrer : appuie longtemps sur le micro, relâche
+        pour envoyer, glisse vers le haut pendant l'appui pour
+        annuler. Un appui court garde les boutons Annuler / Envoyer.</li>
+        <li>Sous ton dernier message : Envoi… / Envoyé / Reçu / Vu.
+        Le « Vu » n'est envoyé que si la personne a une version
+        récente (2.0) ; avec une ancienne version, tu verras
+        seulement Envoyé / Reçu.</li>
         <li>Notifications locales quand l'appli est ouverte ou
         récemment en arrière-plan, recherche toutes les 1,5 secondes,
         badge compteur si iOS le permet. Mais pas de notification
