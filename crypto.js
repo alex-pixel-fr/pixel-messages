@@ -4,6 +4,9 @@
 //   dir/<pseudo>    annuaire {v,salt,hash,iter,pub,created}
 //   inbox/<pseudo>  boîte {v,msgs:[{id,from,to,date,wk,iv,ct,mac,sig}]}
 //   ack/<pseudo>    {ids:[...]}
+//   media/<dest>/<id>/<i>  morceaux MEDIA1 chiffrés (voir sendMedia)
+// Manifeste média (texte chiffré, boîte normale) :
+//   \u0001MEDIA1|<photo|voice>|<id>|<morceaux>|<octets>|<durée s>
 // Chiffrement : RSA 2048, clé de session 64 octets chiffrée en
 // RSA PKCS#1 v1.5, AES-128-CBC, HMAC-SHA256, signature SHA256withRSA,
 // code secret en PBKDF2-HMAC-SHA256 (60 000 itérations).
@@ -20,6 +23,13 @@
   var MAX_BOX_BYTES = 14000;
   var MAX_TEXT_LENGTH = 1000;
   var PBKDF2_ITERATIONS = 60000;
+  // Protocole MEDIA1 (identique à Wifi.java) : fichier encodé base64,
+  // découpé en segments de 40 000 caractères, chaque segment chiffré
+  // par seal() avec AAD from|to|<id>-<i>|date, déposé dans
+  // media/<destinataire>/<id>/<i>. Max 8 morceaux (~240 Ko).
+  var MEDIA_CHUNK_CHARS = 40000;
+  var MEDIA_MAX_CHUNKS = 8;
+  var MEDIA_MAX_BYTES = 240 * 1024;
 
   function WifiError(message) {
     var e = new Error(message);
@@ -29,9 +39,15 @@
 
   // ---------- Base64 / octets ----------
   function b64(bytes) {
-    var bin = '';
-    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin);
+    // Par blocs (multiple de 3) : un média fait jusqu'à 240 Ko.
+    var out = '';
+    for (var i = 0; i < bytes.length; i += 12288) {
+      var part = bytes.subarray(i, Math.min(bytes.length, i + 12288));
+      var bin = '';
+      for (var j = 0; j < part.length; j++) bin += String.fromCharCode(part[j]);
+      out += btoa(bin);
+    }
+    return out;
   }
   function unb64(s) {
     var bin = atob(String(s).replace(/\s/g, ''));
@@ -298,6 +314,68 @@
     return null;
   }
 
+  // ---------- Média MEDIA1 : manifeste et formats ----------
+  // Retourne null si ce n'est pas un manifeste, sinon
+  // {kind, id, chunks, bytes, dur} (champs validés, bornés).
+  function parseMediaManifest(text) {
+    if (typeof text !== 'string' || text.indexOf('\u0001MEDIA1|') !== 0) {
+      return null;
+    }
+    var p = text.split('|');
+    if (p.length < 6) return { invalid: true };
+    var kind = p[1];
+    var chunks = parseInt(p[3], 10);
+    var bytes = parseInt(p[4], 10);
+    var dur = parseInt(p[5], 10);
+    if ((kind !== 'photo' && kind !== 'voice') || !p[2]
+        || !(chunks >= 1 && chunks <= MEDIA_MAX_CHUNKS)
+        || !(bytes >= 1 && bytes <= MEDIA_MAX_BYTES)
+        || !(dur >= 0 && dur <= 3600)) {
+      return { invalid: true };
+    }
+    return { kind: kind, id: p[2], chunks: chunks, bytes: bytes, dur: dur };
+  }
+  function mediaPreview(kind) {
+    return kind === 'photo' ? 'Photo' : 'Message vocal';
+  }
+  // Type MIME deviné depuis l'en-tête du fichier réassemblé : le
+  // manifeste MEDIA1 ne transporte pas le format. Photo Android =
+  // JPEG, vocal Android = AMR ; vocal iPhone (MediaRecorder) =
+  // MP4/AAC le plus souvent. Safari iPhone ne lit pas l'AMR : le
+  // lecteur natif s'affichera mais ne jouera pas ces vocaux-là
+  // (limite documentée, pas de transcodage possible en PWA simple).
+  function sniffMime(kind, bytes) {
+    function starts(sig, off) {
+      off = off || 0;
+      for (var i = 0; i < sig.length; i++) {
+        if (bytes[off + i] !== sig.charCodeAt(i)) return false;
+      }
+      return true;
+    }
+    if (bytes.length > 3 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+      return 'image/jpeg';
+    }
+    if (starts('\x89PNG')) return 'image/png';
+    if (starts('GIF8')) return 'image/gif';
+    if (starts('RIFF') && starts('WEBP', 8)) return 'image/webp';
+    if (starts('#!AMR')) return 'audio/amr';
+    if (starts('ftyp', 4)) return 'audio/mp4';
+    if (bytes.length > 4 && bytes[0] === 0x1a && bytes[1] === 0x45
+        && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'audio/webm';
+    if (starts('OggS')) return 'audio/ogg';
+    if (starts('ID3') || (bytes.length > 1 && bytes[0] === 0xff
+        && (bytes[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
+    if (starts('RIFF') && starts('WAVE', 8)) return 'audio/wav';
+    return kind === 'photo' ? 'image/jpeg' : 'audio/mp4';
+  }
+  function mediaDataUrl(kind, bytes) {
+    return 'data:' + sniffMime(kind, bytes) + ';base64,' + b64(bytes);
+  }
+  function dataUrlBytes(dataUrl) {
+    var comma = String(dataUrl).indexOf(',');
+    return unb64(String(dataUrl).substring(comma + 1));
+  }
+
   // ---------- Protocole MantleDB (miroir de Wifi.java) ----------
   // storage : {get(k), set(k,v)} chaînes ; fetchFn injectable (tests).
   function createClient(storage, fetchFn, base) {
@@ -464,16 +542,50 @@
       saveJson('pm_thread_' + pseudo, msgs);
       return m;
     }
+    // Média local : body = aperçu liste, media = data URL du fichier
+    // réassemblé (photo JPEG ou vocal), dur = secondes (vocal).
+    // Attention quota localStorage (~5 Mo) : une photo compressée
+    // (~200 Ko, ~270 Ko en base64) tient, des dizaines non.
+    function addLocalMedia(pseudo, id, kind, dataUrl, dur, date, mine, pending) {
+      var msgs = loadThread(pseudo);
+      for (var i = 0; i < msgs.length; i++) {
+        if (msgs[i].id === id) return msgs[i];
+      }
+      var m = {
+        id: id, body: mediaPreview(kind), date: date, mine: mine,
+        pending: pending, kind: kind, media: dataUrl, dur: dur || 0
+      };
+      msgs.push(m);
+      msgs.sort(function (a, b) { return a.date - b.date; });
+      if (msgs.length > 500) msgs = msgs.slice(msgs.length - 500);
+      saveJson('pm_thread_' + pseudo, msgs);
+      return m;
+    }
     function markSent(pseudo, id) {
       var msgs = loadThread(pseudo);
       msgs.forEach(function (m) { if (m.id === id) m.pending = false; });
       saveJson('pm_thread_' + pseudo, msgs);
     }
+    // Textes en attente uniquement : un média en attente se renvoie
+    // par sendMedia (morceaux + manifeste), jamais comme texte.
     function pendingMessages() {
       var out = [];
       loadConvs().forEach(function (c) {
         loadThread(c.pseudo).forEach(function (m) {
-          if (m.mine && m.pending) out.push({ pseudo: c.pseudo, msg: m });
+          if (m.mine && m.pending && !m.kind) {
+            out.push({ pseudo: c.pseudo, msg: m });
+          }
+        });
+      });
+      return out;
+    }
+    function pendingMediaMessages() {
+      var out = [];
+      loadConvs().forEach(function (c) {
+        loadThread(c.pseudo).forEach(function (m) {
+          if (m.mine && m.pending && m.kind && m.media) {
+            out.push({ pseudo: c.pseudo, msg: m });
+          }
         });
       });
       return out;
@@ -530,6 +642,84 @@
       throw WifiError('Envoi impossible pour le moment, réessaie.');
     }
 
+    // ---------- Médias chiffrés MEDIA1 (miroir de Wifi.java) ----------
+    async function recipientPub(to) {
+      var pub = storage.get('pm_pub_' + to) || '';
+      if (!pub) {
+        pub = await lookupPublicKey(to, false);
+        if (pub == null) {
+          throw WifiError('Le pseudo @' + to + ' n\'existe pas encore. Demande-lui d\'ouvrir Pixel Messages et de créer son pseudo.');
+        }
+      }
+      return pub;
+    }
+
+    // Envoie un média (octets déjà compressés) : morceaux chiffrés
+    // d'abord, manifeste ensuite via la boîte normale. Même id et
+    // même date pour les morceaux et le manifeste, comme Android.
+    // onProgress(faits, total) optionnel, appelé après chaque morceau.
+    async function sendMedia(to, id, kind, data, dur, date, onProgress) {
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      if (kind !== 'photo' && kind !== 'voice') {
+        throw WifiError('Type de média inconnu.');
+      }
+      if (!data || data.length < 1 || data.length > MEDIA_MAX_BYTES) {
+        throw WifiError('Fichier trop gros pour la messagerie Wi-Fi (240 Ko max après compression).');
+      }
+      var pub = await recipientPub(to);
+      var encoded = b64(data);
+      var chunks = Math.ceil(encoded.length / MEDIA_CHUNK_CHARS);
+      if (chunks > MEDIA_MAX_CHUNKS) {
+        throw WifiError('Fichier trop gros pour la messagerie Wi-Fi (240 Ko max après compression).');
+      }
+      for (var i = 0; i < chunks; i++) {
+        var part = encoded.substring(i * MEDIA_CHUNK_CHARS,
+          Math.min(encoded.length, (i + 1) * MEDIA_CHUNK_CHARS));
+        var chunkId = id + '-' + i;
+        var sealed = await seal(part, pub, identity().priv,
+          aad(me, to, chunkId, date));
+        await putJson('media/' + to + '/' + id + '/' + i, {
+          id: chunkId, from: me, to: to, date: date,
+          wk: sealed.wk, iv: sealed.iv, ct: sealed.ct,
+          mac: sealed.mac, sig: sealed.sig
+        });
+        if (onProgress) onProgress(i + 1, chunks);
+      }
+      var manifest = '\u0001MEDIA1|' + kind + '|' + id + '|' + chunks
+        + '|' + data.length + '|' + (dur || 0);
+      await sendMessage(to, id, manifest, date);
+    }
+
+    // Télécharge, déchiffre et réassemble un média reçu, puis
+    // supprime les morceaux sur le serveur (DELETE, best effort).
+    // Morceau absent / réseau : WifiError (on réessaiera, le
+    // manifeste n'est pas marqué vu). Signature/MAC/taille faux :
+    // erreur simple (message illisible, pas de boucle).
+    async function fetchMedia(from, kind, id, chunks, expectedBytes, date) {
+      var me = myPseudo();
+      var senderPub = storage.get('pm_pub_' + from) || '';
+      if (!senderPub) senderPub = await lookupPublicKey(from, false);
+      if (senderPub == null) throw WifiError('Expéditeur inconnu.');
+      var encoded = '';
+      for (var i = 0; i < chunks; i++) {
+        var entry = await getJson('media/' + me + '/' + id + '/' + i);
+        if (entry == null) throw WifiError('Morceau de média manquant.');
+        encoded += await open(entry, identity().priv, senderPub,
+          aad(from, me, id + '-' + i, date));
+      }
+      var data = unb64(encoded);
+      // Réception complète : les morceaux ne servent plus.
+      for (var j = 0; j < chunks; j++) {
+        try { await request('DELETE', 'media/' + me + '/' + id + '/' + j, null); }
+        catch (e) { /* nettoyage best effort, comme Android */ }
+      }
+      if (expectedBytes && data.length !== expectedBytes) {
+        throw new Error('taille de média incohérente');
+      }
+      return data;
+    }
+
     async function receiveMessages(openPseudo) {
       var changed = [];
       var me = myPseudo();
@@ -551,9 +741,32 @@
           if (senderPub == null) continue;
           var text = await open(m, identity().priv, senderPub,
             aad(m.from, me, m.id, m.date));
-          addLocalMessage(m.from, m.id, text, m.date, false, false);
           var isOpen = m.from === openPseudo;
-          touchConv(m.from, text, m.date, isOpen ? 0 : 1, isOpen);
+          var manifest = parseMediaManifest(text);
+          if (manifest && !manifest.invalid) {
+            // Manifeste MEDIA1 : télécharger les morceaux chiffrés,
+            // réassembler, aperçu Photo / Message vocal. Échec
+            // réseau ou morceau manquant (WifiError) : on ne marque
+            // pas vu, réessai au prochain tour (comme Android).
+            var data;
+            try {
+              data = await fetchMedia(m.from, manifest.kind, m.id,
+                manifest.chunks, manifest.bytes, m.date);
+            } catch (eMedia) {
+              if (eMedia.name === 'WifiError') continue;
+              throw eMedia;
+            }
+            addLocalMedia(m.from, m.id, manifest.kind,
+              mediaDataUrl(manifest.kind, data), manifest.dur,
+              m.date, false, false);
+            touchConv(m.from, mediaPreview(manifest.kind), m.date,
+              isOpen ? 0 : 1, isOpen);
+          } else if (manifest) {
+            throw new Error('manifeste média invalide');
+          } else {
+            addLocalMessage(m.from, m.id, text, m.date, false, false);
+            touchConv(m.from, text, m.date, isOpen ? 0 : 1, isOpen);
+          }
           if (changed.indexOf(m.from) < 0) changed.push(m.from);
         } catch (e) {
           if (e.name === 'WifiError') throw e;
@@ -591,9 +804,13 @@
       touchConv: touchConv,
       loadThread: loadThread,
       addLocalMessage: addLocalMessage,
+      addLocalMedia: addLocalMedia,
       markSent: markSent,
       pendingMessages: pendingMessages,
+      pendingMediaMessages: pendingMediaMessages,
       sendMessage: sendMessage,
+      sendMedia: sendMedia,
+      fetchMedia: fetchMedia,
       receiveMessages: receiveMessages
     };
   }
@@ -605,6 +822,13 @@
     validateCode: validateCode,
     createClient: createClient,
     MAX_TEXT_LENGTH: MAX_TEXT_LENGTH,
+    MEDIA_CHUNK_CHARS: MEDIA_CHUNK_CHARS,
+    MEDIA_MAX_CHUNKS: MEDIA_MAX_CHUNKS,
+    MEDIA_MAX_BYTES: MEDIA_MAX_BYTES,
+    parseMediaManifest: parseMediaManifest,
+    mediaPreview: mediaPreview,
+    mediaDataUrl: mediaDataUrl,
+    dataUrlBytes: dataUrlBytes,
     _crypto: {
       generateKeyPair: generateKeyPair, seal: seal, open: open,
       aad: aad, pbkdf2: pbkdf2, b64: b64, unb64: unb64

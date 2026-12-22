@@ -21,12 +21,16 @@
     <div id="title">Pixel Messages</div>
     <div id="subtitle"></div>
   </div>
+  <button id="notifBellBtn" class="icon-btn" type="button"
+    aria-label="Notifications" title="Notifications">&#128276;</button>
   <button id="infoBtn" class="icon-btn" aria-label="Informations">i</button>
 </header>
 
 <div id="installHint" class="hidden">
-  Pour installer l'appli : touche <strong>Partager</strong> en bas de Safari,
-  puis <strong>Sur l'écran d'accueil</strong>.
+  Pour installer l'appli et pouvoir activer les notifications : touche
+  <strong>Partager</strong> en bas de Safari, puis
+  <strong>Sur l'écran d'accueil</strong>. Ouvre ensuite l'icône
+  <strong>Messages</strong> et touche la cloche en haut à droite.
   <button id="installHintClose" aria-label="Fermer">&#10005;</button>
 </div>
 
@@ -104,7 +108,22 @@
   <!-- Discussion -->
   <section id="viewChat" class="view hidden">
     <div id="messages"></div>
+    <div id="emojiPanel" class="hidden" aria-label="Emojis"></div>
+    <div id="recordBar" class="hidden">
+      <span id="recordDot"></span>
+      <span id="recordTime">0:00</span>
+      <span class="record-hint">Enregistrement…</span>
+      <button id="recordCancelBtn" type="button">Annuler</button>
+      <button id="recordSendBtn" type="button">Envoyer</button>
+    </div>
     <div id="composer">
+      <button id="emojiBtn" class="composer-btn" type="button"
+        aria-label="Emojis">&#9786;</button>
+      <button id="photoBtn" class="composer-btn" type="button"
+        aria-label="Envoyer une photo">&#128247;</button>
+      <button id="micBtn" class="composer-btn" type="button"
+        aria-label="Message vocal">&#127908;</button>
+      <input id="photoInput" type="file" accept="image/*" class="hidden">
       <textarea id="composerText" rows="1" maxlength="1000"
         placeholder="Message Wi-Fi…"></textarea>
       <button id="sendBtn" aria-label="Envoyer">&#10148;</button>
@@ -114,11 +133,50 @@
   <!-- Informations / limites -->
   <section id="viewInfo" class="view hidden">
     <div class="card">
+      <h2>Notifications</h2>
+      <p id="notifStatus" class="hint">Vérification des notifications…</p>
+      <button id="notifBtn" class="primary" type="button">Activer les notifications</button>
+      <ol class="limits">
+        <li>Installe l'appli sur l'écran d'accueil : dans Safari,
+        <strong>Partager</strong> puis <strong>Sur l'écran d'accueil</strong>
+        (iOS 16.4 ou plus récent pour les notifications).</li>
+        <li>Ouvre l'icône <strong>Messages</strong> de l'écran d'accueil
+        (pas l'onglet Safari).</li>
+        <li>Touche <strong>Activer les notifications</strong> ci-dessus
+        (ou la cloche en haut à droite), puis <strong>Autoriser</strong>.</li>
+      </ol>
+      <p class="hint">Ensuite : notification locale dès qu'un message
+      Wi-Fi arrive pendant que l'appli est ouverte ou récemment passée
+      en arrière-plan (tant qu'iOS la laisse tourner), recherche de
+      nouveaux messages toutes les 1,5 secondes, et badge compteur sur
+      l'icône si iOS le permet. Selon tes réglages iOS, la bannière
+      peut ne pas s'afficher quand l'appli est déjà au premier plan :
+      la notification va alors dans le centre de notifications.</p>
+      <p class="hint"><strong>Limite honnête, appli fermée :</strong>
+      iOS exige une PWA installée sur l'écran d'accueil (iOS 16.4+)
+      <em>et</em> du Web Push envoyé par un serveur avec des clés
+      VAPID. Sans serveur push gratuit sans compte propre, et sans
+      exposer la clé privée VAPID dans le code public, il n'y a pas
+      de notification instantanée quand l'appli est fermée ou
+      suspendue par iOS depuis un moment. Les messages t'attendent
+      sur le serveur et arrivent dès que tu rouvres l'appli.</p>
+    </div>
+    <div class="card">
       <h2>À savoir</h2>
       <ul class="limits">
-        <li>Texte uniquement pour le moment, pas de photos.</li>
-        <li>Pas de notification quand l'appli est fermée : les messages
-        arrivent quand tu ouvres l'appli ou la discussion.</li>
+        <li>Texte, photos et messages vocaux, chiffrés de bout en bout.
+        Photo réduite à 1024 px maximum (environ 200 Ko), vocal de
+        60 secondes maximum.</li>
+        <li>Un vocal envoyé depuis Android peut ne pas se lire sur
+        iPhone (format AMR non lu par Safari) ; un vocal enregistré
+        ici part au format du navigateur (MP4/AAC le plus souvent).</li>
+        <li>Notifications locales quand l'appli est ouverte ou
+        récemment en arrière-plan, recherche toutes les 1,5 secondes,
+        badge compteur si iOS le permet. Mais pas de notification
+        instantanée appli fermée : iOS exige PWA installée sur
+        l'écran d'accueil (iOS 16.4+) + Web Push avec serveur VAPID,
+        non mis en place ici (voir la carte Notifications ci-dessus).
+        Les messages arrivent dès que tu rouvres l'appli.</li>
         <li>Un message non lu peut disparaître du serveur après environ
         1 semaine. L'historique reste sur ton téléphone.</li>
         <li>12 messages non lus maximum par personne : si ta boîte est
@@ -133,6 +191,11 @@
     </div>
   </section>
 </main>
+
+<div id="photoOverlay" class="hidden" role="dialog" aria-label="Photo en plein écran">
+  <img id="photoOverlayImg" alt="Photo reçue">
+  <button id="photoOverlayClose" aria-label="Fermer">&#10005;</button>
+</div>
 
 <div id="toast" class="hidden" role="alert"></div>
 <div id="busy" class="hidden"><div class="spinner"></div></div>
