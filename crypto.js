@@ -1294,8 +1294,20 @@
             }
             if (!senderPub) continue;
             threadPseudo = threadPseudoFor(m.from);
-            var text = await open(m, identity().priv, senderPub,
-              aad(m.from, boxPseudo, m.id, m.date));
+            var text;
+            try {
+              text = await open(m, identity().priv, senderPub,
+                aad(m.from, boxPseudo, m.id, m.date));
+            } catch (eOpen) {
+              // Cle en cache perimee : relire l'annuaire. Cle
+              // differente non acceptee -> WifiError keyChanged,
+              // message NON marque vu, relu apres acceptation.
+              // Cle deja acceptee ailleurs -> reessai immediat.
+              var fresh = await lookupPublicKey(m.from, false);
+              if (!fresh || fresh === senderPub) throw eOpen;
+              text = await open(m, identity().priv, fresh,
+                aad(m.from, boxPseudo, m.id, m.date));
+            }
             var isOpen = threadPseudo === openPseudo;
             var seenReceipt = parseSeen(text);
             if (seenReceipt) {

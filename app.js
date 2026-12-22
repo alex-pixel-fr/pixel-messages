@@ -699,6 +699,7 @@
       receiveInFlight = false;
     }
   }
+  var keyChangeDeclined = {};
   async function receiveInner(showErrors) {
     var before = {};
     client.loadConvs().forEach(function (c) {
@@ -724,11 +725,18 @@
       return true;
     } catch (e) {
       if (e.keyChanged) {
-        if (confirm(e.message + '\n\nAccepter la nouvelle clé ?')) {
+        if (keyChangeDeclined[e.keyChanged]) return false;
+        if (confirm('La clé de sécurité de @' + e.keyChanged
+            + ' a changé (nouveau téléphone, réinstallation ou '
+            + 'reconnexion). Ses nouveaux messages sont gardés en '
+            + 'attente. Si c\'est bien cette personne, accepter '
+            + 'la nouvelle clé pour les relire ?')) {
           try {
             await client.lookupPublicKey(e.keyChanged, true);
             return receiveInner(showErrors);
           } catch (e2) { if (showErrors) toast(e2.message); }
+        } else {
+          keyChangeDeclined[e.keyChanged] = true;
         }
         return false;
       }
