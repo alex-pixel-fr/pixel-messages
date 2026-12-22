@@ -1,9 +1,9 @@
 // Messagerie Wi-Fi/4G Pixel Messages — version web (iPhone PWA).
-// Même backend kvdb dédié, même protocole et même chiffrement que
+// Même backend MantleDB dédié, même protocole et même chiffrement que
 // l'appli Android (~/workspace/pixel-sms, Wifi.java + Crypto.java) :
-//   dir:<pseudo>    annuaire {v,salt,hash,iter,pub,created}
-//   inbox:<pseudo>  boîte {v,msgs:[{id,from,to,date,wk,iv,ct,mac,sig}]}
-//   ack:<pseudo>    {ids:[...]}
+//   dir/<pseudo>    annuaire {v,salt,hash,iter,pub,created}
+//   inbox/<pseudo>  boîte {v,msgs:[{id,from,to,date,wk,iv,ct,mac,sig}]}
+//   ack/<pseudo>    {ids:[...]}
 // Chiffrement : RSA 2048, clé de session 64 octets chiffrée en
 // RSA PKCS#1 v1.5, AES-128-CBC, HMAC-SHA256, signature SHA256withRSA,
 // code secret en PBKDF2-HMAC-SHA256 (60 000 itérations).
@@ -15,7 +15,7 @@
 (function (global) {
   'use strict';
 
-  var BASE = 'https://kvdb.io/N8gEyAejiNwXeeoYJsXMDH/';
+  var BASE = 'https://mantledb.sh/v2/pixel-messages-93bf60873222edb8175d2c52f1dd19c5/';
   var MAX_BOX_MESSAGES = 12;
   var MAX_BOX_BYTES = 14000;
   var MAX_TEXT_LENGTH = 1000;
@@ -298,7 +298,7 @@
     return null;
   }
 
-  // ---------- Protocole kvdb (miroir de Wifi.java) ----------
+  // ---------- Protocole MantleDB (miroir de Wifi.java) ----------
   // storage : {get(k), set(k,v)} chaînes ; fetchFn injectable (tests).
   function createClient(storage, fetchFn, base) {
     base = base || BASE;
@@ -326,8 +326,8 @@
       }
       var text = await resp.text();
       if (resp.status === 404) return null;
-      if (resp.status === 403 && text.indexOf('email address not verified') >= 0) {
-        throw WifiError('Le service de messagerie n\'est pas encore activé : Alex doit valider l\'e-mail de confirmation kvdb reçu sur sa boîte mail, puis réessaie.');
+      if (resp.status === 403 || resp.status === 413) {
+        throw WifiError('Le serveur de messagerie refuse l\'écriture (espace plein ou entrée trop grosse). Réessaie plus tard.');
       }
       if (resp.status === 429) {
         throw WifiError('Trop de demandes pour le moment, attends une minute puis réessaie.');
@@ -343,13 +343,7 @@
       return JSON.parse(body);
     }
     async function putJson(key, value) {
-      try {
-        await request('POST', key + '?ttl=2592000', JSON.stringify(value));
-      } catch (e) {
-        if (e.message && e.message.indexOf('erreur 400') >= 0) {
-          await request('POST', key, JSON.stringify(value));
-        } else { throw e; }
-      }
+      await request('POST', key, JSON.stringify(value));
     }
 
     function myPseudo() {
@@ -370,7 +364,7 @@
     }
 
     async function register(pseudo, code) {
-      var existing = await getJson('dir:' + pseudo);
+      var existing = await getJson('dir/' + pseudo);
       if (existing != null) {
         throw WifiError('Le pseudo @' + pseudo + ' est déjà pris. Choisis-en un autre, ou connecte-toi avec ton code si c\'est le tien.');
       }
@@ -381,18 +375,18 @@
         v: 1, salt: b64(salt), hash: b64(hash),
         iter: PBKDF2_ITERATIONS, pub: pair.pub, created: Date.now()
       };
-      await putJson('dir:' + pseudo, entry);
-      var check = await getJson('dir:' + pseudo);
+      await putJson('dir/' + pseudo, entry);
+      var check = await getJson('dir/' + pseudo);
       if (check == null || check.pub !== pair.pub) {
         throw WifiError('Le pseudo @' + pseudo + ' vient d\'être pris par quelqu\'un d\'autre. Choisis-en un autre.');
       }
-      try { await putJson('inbox:' + pseudo, { v: 1, msgs: [] }); } catch (e) {}
+      try { await putJson('inbox/' + pseudo, { v: 1, msgs: [] }); } catch (e) {}
       saveIdentity(pseudo, pair);
       await pinKey(pseudo, pair.pub);
     }
 
     async function login(pseudo, code) {
-      var entry = await getJson('dir:' + pseudo);
+      var entry = await getJson('dir/' + pseudo);
       if (entry == null) {
         throw WifiError('Le pseudo @' + pseudo + ' n\'existe pas encore. Vérifie l\'orthographe, ou crée-le.');
       }
@@ -404,13 +398,13 @@
       var pair = await generateKeyPair();
       entry.pub = pair.pub;
       entry.rotated = Date.now();
-      await putJson('dir:' + pseudo, entry);
+      await putJson('dir/' + pseudo, entry);
       saveIdentity(pseudo, pair);
       await pinKey(pseudo, pair.pub);
     }
 
     async function lookupPublicKey(pseudo, forcePin) {
-      var entry = await getJson('dir:' + pseudo);
+      var entry = await getJson('dir/' + pseudo);
       if (entry == null) return null;
       var pub = entry.pub || '';
       if (!pub) return null;
@@ -432,10 +426,10 @@
         if (!me) return;
         var last = parseInt(storage.get('pm_dir_refresh') || '0', 10);
         if (Date.now() - last < 24 * 60 * 60 * 1000) return;
-        var entry = await getJson('dir:' + me);
+        var entry = await getJson('dir/' + me);
         if (entry == null) return;
         if (identity().pub !== entry.pub) return;
-        await putJson('dir:' + me, entry);
+        await putJson('dir/' + me, entry);
         storage.set('pm_dir_refresh', String(Date.now()));
       } catch (e) {}
     }
@@ -503,11 +497,11 @@
         mac: sealed.mac, sig: sealed.sig
       };
       for (var attempt = 0; attempt < 3; attempt++) {
-        var box = await getJson('inbox:' + to);
+        var box = await getJson('inbox/' + to);
         var msgs = (box && box.msgs) || [];
         var acked = {};
         try {
-          var ack = await getJson('ack:' + to);
+          var ack = await getJson('ack/' + to);
           if (ack && ack.ids) ack.ids.forEach(function (x) { acked[x] = true; });
         } catch (e) {}
         var kept = [], alreadyThere = false;
@@ -526,8 +520,8 @@
         if (JSON.stringify(newBox).length > MAX_BOX_BYTES) {
           throw WifiError('Message trop long ou boîte de @' + to + ' pleine. Raccourcis le message ou attends qu\'il ouvre l\'appli.');
         }
-        await putJson('inbox:' + to, newBox);
-        var verifyBox = await getJson('inbox:' + to);
+        await putJson('inbox/' + to, newBox);
+        var verifyBox = await getJson('inbox/' + to);
         var present = verifyBox && (verifyBox.msgs || []).some(function (m) {
           return m && m.id === id;
         });
@@ -540,7 +534,7 @@
       var changed = [];
       var me = myPseudo();
       if (!me) return changed;
-      var box = await getJson('inbox:' + me);
+      var box = await getJson('inbox/' + me);
       if (box == null || !box.msgs) return changed;
       var seen = loadJson('pm_seen', []);
       var seenSet = {};
@@ -577,7 +571,7 @@
         var ids = Object.keys(seenSet).slice(-500);
         saveJson('pm_seen', ids);
         try {
-          await putJson('ack:' + me, { ids: ids.slice(-100) });
+          await putJson('ack/' + me, { ids: ids.slice(-100) });
         } catch (e) {}
       }
       return changed;
@@ -590,7 +584,7 @@
       login: login,
       lookupPublicKey: lookupPublicKey,
       pseudoExists: async function (pseudo) {
-        return (await getJson('dir:' + pseudo)) != null;
+        return (await getJson('dir/' + pseudo)) != null;
       },
       refreshDirectoryIfNeeded: refreshDirectoryIfNeeded,
       loadConvs: loadConvs,
