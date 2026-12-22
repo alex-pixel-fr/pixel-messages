@@ -70,6 +70,11 @@ button.primary {
   font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 6px;
 }
 button.primary:disabled { background: #a8c7fa; }
+button.danger {
+  display: block; width: 100%; padding: 14px; border: none;
+  border-radius: 999px; background: #d93025; color: #fff;
+  font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 6px;
+}
 button.link {
   display: block; width: 100%; padding: 12px; border: none;
   background: transparent; color: #0b57d0; font-size: 15px;
@@ -158,6 +163,61 @@ button.link {
 }
 .bubble.media audio { display: block; width: 230px; max-width: 100%; }
 .voice-label { font-size: 13px; padding: 4px 8px 2px; opacity: .85; }
+
+/* Bulle vocale façon WhatsApp : play rond, forme d'onde,
+   avatar de l'expéditeur + badge micro, durée, heure, coches. */
+.bubble.voice { width: 300px; max-width: 88%; padding: 8px 10px 6px; }
+.voice-row { display: flex; align-items: center; gap: 8px; }
+.voice-play {
+  width: 44px; height: 44px; border-radius: 50%; border: none;
+  flex: none; cursor: pointer; display: flex;
+  align-items: center; justify-content: center; padding: 0;
+}
+.voice-play svg { width: 20px; height: 20px; display: block; }
+.bubble.theirs .voice-play { background: #0b57d0; color: #fff; }
+.bubble.mine .voice-play { background: #fff; color: #0b57d0; }
+.voice-play:disabled { opacity: .45; cursor: default; }
+.voice-main { flex: 1; min-width: 0; }
+.voice-wave {
+  position: relative; display: flex; align-items: center;
+  gap: 2px; height: 34px; cursor: pointer;
+  touch-action: manipulation;
+}
+.voice-wave .bar {
+  flex: 1; min-width: 2px; border-radius: 2px;
+  background: rgba(128, 134, 139, .45);
+}
+.bubble.mine .voice-wave .bar { background: rgba(255, 255, 255, .45); }
+.voice-wave .bar.played { background: #0b57d0; }
+.bubble.mine .voice-wave .bar.played { background: #fff; }
+.voice-cursor {
+  position: absolute; top: 50%; width: 12px; height: 12px;
+  border-radius: 50%; background: #0b57d0;
+  transform: translate(-50%, -50%); pointer-events: none;
+  box-shadow: 0 1px 3px rgba(0,0,0,.35);
+}
+.bubble.mine .voice-cursor { background: #fff; }
+.voice-bottom {
+  display: flex; justify-content: space-between; align-items: center;
+  font-size: 11px; opacity: .85; margin-top: 1px;
+  font-variant-numeric: tabular-nums;
+}
+.voice-time { white-space: nowrap; }
+.voice-ticks { font-weight: 700; letter-spacing: -2px; margin-left: 3px; }
+.voice-ticks.seen { color: #53bdeb; opacity: 1; }
+.voice-avatar-wrap { position: relative; flex: none; }
+.voice-avatar { width: 44px; height: 44px; font-size: 18px; }
+.voice-mic-badge {
+  position: absolute; right: -2px; bottom: -2px;
+  width: 18px; height: 18px; border-radius: 50%;
+  background: #0b57d0; color: #fff;
+  display: flex; align-items: center; justify-content: center;
+  border: 2px solid #e9eef6;
+}
+.bubble.mine .voice-mic-badge { border-color: #0b57d0; background: #fff; color: #0b57d0; }
+.voice-mic-badge svg { width: 10px; height: 10px; display: block; }
+.voice-note { font-size: 12px; padding: 4px 2px 2px; opacity: .9; line-height: 1.35; }
+.voice-audio-hidden { display: none; }
 .media-progress { font-size: 12px; padding: 4px 8px 2px; opacity: .85; }
 
 #photoOverlay {
@@ -273,6 +333,9 @@ button.link {
     background: #1e1f20; color: #e3e3e3; border-color: #444746;
   }
   .bubble.theirs { background: #2a2b2e; color: #e3e3e3; }
+  .bubble.theirs .voice-mic-badge { border-color: #2a2b2e; }
+  .bubble.theirs .voice-wave .bar.played { background: #8ab4f8; }
+  .bubble.theirs .voice-cursor { background: #8ab4f8; }
   #composer { background: #131314; }
   #emojiPanel { background: #1e1f20; border-color: #2a2b2e; }
   #emojiPanel button:active { background: #2a2b2e; }

@@ -2,11 +2,19 @@
 // Même backend MantleDB dédié, même protocole et même chiffrement que
 // l'appli Android (~/workspace/pixel-sms, Wifi.java + Crypto.java) :
 //   dir/<pseudo>    annuaire {v,salt,hash,iter,pub,created,
-//                     name?,avatar?,feat?} (2.0 : nom d'affichage
-//                     40 car. max, avatar JPEG base64 sans préfixe
-//                     data: ~96px / 20000 car. max, feat:2 =
-//                     comprend les accusés Vu SEEN1 ; les anciens
-//                     clients ignorent ces champs)
+//                     name?,avatar?,feat?,movedFrom?} (2.0 : nom
+//                     d'affichage 40 car. max, avatar JPEG base64
+//                     sans préfixe data: ~96px / 20000 car. max,
+//                     feat>=2 = comprend les accusés Vu SEEN1 ;
+//                     3.0 : feat:3 = comprend aussi le changement
+//                     de pseudo. Après un changement, l'ancien
+//                     dir/<ancien> devient une redirection
+//                     {v:1,movedTo:<nouveau>,feat:3,movedAt} sans
+//                     pub ni hash : l'ancien @ n'est pas
+//                     réutilisable, et les clients à jour suivent
+//                     movedTo (3 sauts max) pour écrire dans
+//                     inbox/<nouveau>. Les anciens clients
+//                     ignorent ces champs)
 //   inbox/<pseudo>  boîte {v,msgs:[{id,from,to,date,wk,iv,ct,mac,sig}]}
 //   ack/<pseudo>    {ids:[...]} (accusé Reçu)
 //   media/<dest>/<id>/<i>  morceaux MEDIA1 chiffrés (voir sendMedia)
@@ -39,8 +47,11 @@
   var MEDIA_CHUNK_CHARS = 40000;
   var MEDIA_MAX_CHUNKS = 8;
   var MEDIA_MAX_BYTES = 240 * 1024;
-  // Protocole 2.0 (identique à Android 2.0).
-  var FEAT = 2;
+  // Protocole 3.0 (identique au lot Android parallèle) : feat:3
+  // écrit partout où feat:2 l'était. SEEN1 inchangé : envoyé dès
+  // que le contact a feat >= 2.
+  var FEAT = 3;
+  var MAX_REDIRECTS = 3; // sauts movedTo suivis au maximum
   var DISPLAY_NAME_MAX = 40;
   var AVATAR_MAX_B64 = 20000;
   var PROFILE_REFRESH_MS = 60000; // throttle GET dir/<contact>
@@ -441,6 +452,51 @@
       } catch (e) { return fallback; }
     }
     function saveJson(key, value) { storage.set(key, JSON.stringify(value)); }
+    function clearKey(key) {
+      if (storage.remove) storage.remove(key);
+      else storage.set(key, '');
+    }
+
+    // ---------- Alias de changement de pseudo (3.0) ----------
+    // pm_aliases : {ancien: nouveau} appris via dir (movedTo /
+    // movedFrom). L'ancien @ n'étant jamais réutilisable, un alias
+    // appris reste vrai pour toujours.
+    function loadAliases() { return loadJson('pm_aliases', {}) || {}; }
+    function saveAlias(oldPseudo, newPseudo) {
+      if (!oldPseudo || !newPseudo || oldPseudo === newPseudo) return;
+      var aliases = loadAliases();
+      if (aliases[oldPseudo] === newPseudo) return;
+      aliases[oldPseudo] = newPseudo;
+      saveJson('pm_aliases', aliases);
+    }
+    // Suit les alias locaux (sans réseau), 3 sauts max, anti-cycle.
+    function resolveLocalAlias(pseudo) {
+      var aliases = loadAliases();
+      var current = pseudo;
+      for (var i = 0; i < MAX_REDIRECTS; i++) {
+        var next = aliases[current];
+        if (!next || next === current) break;
+        current = next;
+      }
+      return current;
+    }
+    // Anciens pseudos à moi : pm_old_pseudo (le dernier) +
+    // pm_old_pseudos (tous, pour drainer chaque ancienne boîte).
+    function myOldPseudos() {
+      var list = loadJson('pm_old_pseudos', []) || [];
+      var last = storage.get('pm_old_pseudo');
+      if (last && list.indexOf(last) < 0) list.push(last);
+      return list.filter(function (p) { return p && p !== myPseudo(); });
+    }
+    function rememberOldPseudo(oldPseudo) {
+      if (!oldPseudo) return;
+      storage.set('pm_old_pseudo', oldPseudo);
+      var list = loadJson('pm_old_pseudos', []) || [];
+      if (list.indexOf(oldPseudo) < 0) {
+        list.push(oldPseudo);
+        saveJson('pm_old_pseudos', list);
+      }
+    }
 
     async function request(method, key, body) {
       var opts = { method: method, headers: { 'Accept': 'application/json' } };
@@ -529,10 +585,83 @@
       storage.set('pm_dir_refresh', String(Date.now()));
     }
 
-    // displayName optionnel (40 car. max) ; feat:2 toujours écrit.
+    // ---------- Redirection movedTo (3.0) ----------
+    // Résout un pseudo vers sa destination réelle : alias local
+    // d'abord, puis GET dir en suivant movedTo (3 sauts max).
+    // Retourne {pseudo, entry} (entry = entrée finale, ou null si
+    // le pseudo final n'existe pas) et persiste les alias appris.
+    async function resolveDestination(pseudo) {
+      var current = resolveLocalAlias(pseudo);
+      var chain = [pseudo];
+      if (current !== pseudo) chain.push(current);
+      for (var hop = 0; hop <= MAX_REDIRECTS; hop++) {
+        var entry = await getJson('dir/' + current);
+        if (entry == null) return { pseudo: current, entry: null };
+        if (entry.movedFrom) saveAlias(entry.movedFrom, current);
+        var movedTo = typeof entry.movedTo === 'string'
+          ? normalizePseudo(entry.movedTo) : '';
+        if (!movedTo || movedTo === current) {
+          chain.forEach(function (p) { saveAlias(p, current); });
+          return { pseudo: current, entry: entry };
+        }
+        if (hop === MAX_REDIRECTS) break;
+        saveAlias(current, movedTo);
+        current = movedTo;
+        chain.push(current);
+      }
+      throw WifiError('Le pseudo @' + pseudo + ' redirige en boucle '
+        + 'sur le serveur. Vérifie le pseudo avec la personne.');
+    }
+    // Vérifie l'épinglage de clé pour un contact résolu, épingle
+    // sous le pseudo final et sous celui demandé (même clé après
+    // un changement de @ : l'historique reste rattaché), met le
+    // profil en cache sous les deux. Retourne la clé publique.
+    async function acceptResolvedKey(requested, resolved, forcePin) {
+      var entry = resolved.entry;
+      var pub = (entry && entry.pub) || '';
+      if (!pub) return null;
+      var pins = loadJson('pm_pins', {});
+      var fingerprint = await sha256Hex(pub);
+      var pinned = pins[resolved.pseudo] || pins[requested] || '';
+      if (pinned && pinned !== fingerprint && !forcePin) {
+        var err = WifiError('La clé de sécurité de @' + requested + ' a changé (nouveau téléphone ou réinstallation ?). Vérifie avec la personne avant de continuer.');
+        err.keyChanged = requested;
+        throw err;
+      }
+      await pinKey(resolved.pseudo, pub);
+      if (requested !== resolved.pseudo) await pinKey(requested, pub);
+      cacheContactProfile(resolved.pseudo, entry);
+      if (requested !== resolved.pseudo) {
+        cacheContactProfile(requested, entry);
+      }
+      return pub;
+    }
+    // Pseudo de discussion local pour un expéditeur : si le contact
+    // a changé de @ et qu'une discussion existe sous l'ancien
+    // (alias inverse connu), le message rejoint ce fil existant.
+    function threadPseudoFor(from) {
+      var convs = loadConvs();
+      var has = function (p) {
+        return convs.some(function (c) { return c.pseudo === p; })
+          || loadThread(p).length > 0;
+      };
+      if (has(from)) return from;
+      var aliases = loadAliases();
+      var olds = Object.keys(aliases).filter(function (old) {
+        return resolveLocalAlias(old) === from && has(old);
+      });
+      return olds.length ? olds[0] : from;
+    }
+
+    // displayName optionnel (40 car. max) ; feat:3 toujours écrit.
     async function register(pseudo, code, displayName) {
       var existing = await getJson('dir/' + pseudo);
       if (existing != null) {
+        if (existing.movedTo) {
+          throw WifiError('Le pseudo @' + pseudo + ' est l\'ancien pseudo de @'
+            + normalizePseudo(existing.movedTo)
+            + ' : il ne peut pas être réutilisé. Choisis-en un autre.');
+        }
         throw WifiError('Le pseudo @' + pseudo + ' est déjà pris. Choisis-en un autre, ou connecte-toi avec ton code si c\'est le tien.');
       }
       var pair = await generateKeyPair();
@@ -551,6 +680,8 @@
         throw WifiError('Le pseudo @' + pseudo + ' vient d\'être pris par quelqu\'un d\'autre. Choisis-en un autre.');
       }
       try { await putJson('inbox/' + pseudo, { v: 1, msgs: [] }); } catch (e) {}
+      clearKey('pm_old_pseudo');
+      clearKey('pm_old_pseudos');
       saveIdentity(pseudo, pair);
       saveMyProfile(name, '');
       await pinKey(pseudo, pair.pub);
@@ -560,6 +691,11 @@
       var entry = await getJson('dir/' + pseudo);
       if (entry == null) {
         throw WifiError('Le pseudo @' + pseudo + ' n\'existe pas encore. Vérifie l\'orthographe, ou crée-le.');
+      }
+      if (entry.movedTo) {
+        var resolved = await resolveDestination(pseudo);
+        throw WifiError('Le pseudo @' + pseudo + ' a changé : connecte-toi '
+          + 'avec @' + resolved.pseudo + ' et ton code secret.');
       }
       var actual = await pbkdf2(code, unb64(entry.salt || ''),
         entry.iter || PBKDF2_ITERATIONS);
@@ -575,57 +711,183 @@
       // Nom/avatar déjà sur le serveur : gardés en local.
       var profile = profileFromEntry(entry);
       saveMyProfile(profile.name, profile.avatar);
+      // Pseudo issu d'un changement : continuer à drainer
+      // l'ancienne boîte (messages d'anciennes applis).
+      if (entry.movedFrom) {
+        saveAlias(entry.movedFrom, pseudo);
+        rememberOldPseudo(normalizePseudo(entry.movedFrom));
+      }
       await pinKey(pseudo, pair.pub);
     }
 
-    async function lookupPublicKey(pseudo, forcePin) {
-      var entry = await getJson('dir/' + pseudo);
-      if (entry == null) return null;
-      var pub = entry.pub || '';
-      if (!pub) return null;
-      var pins = loadJson('pm_pins', {});
-      var pinned = pins[pseudo] || '';
-      var fingerprint = await sha256Hex(pub);
-      if (pinned && pinned !== fingerprint && !forcePin) {
-        var err = WifiError('La clé de sécurité de @' + pseudo + ' a changé (nouveau téléphone ou réinstallation ?). Vérifie avec la personne avant de continuer.');
-        err.keyChanged = pseudo;
-        throw err;
+    // Vérifie le code actuel + que la clé locale est bien celle
+    // publiée pour mon pseudo. Retourne mon entrée dir.
+    async function verifyMyCode(code) {
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      var entry = await getJson('dir/' + me);
+      if (entry == null || entry.movedTo) {
+        throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur'
+          + (entry && entry.movedTo
+            ? ' (il a changé pour @' + normalizePseudo(entry.movedTo) + ')'
+            : '')
+          + '. Reconnecte-toi avec ton code secret.');
       }
-      await pinKey(pseudo, pub);
-      cacheContactProfile(pseudo, entry);
-      return pub;
+      if (!identity() || entry.pub !== identity().pub) {
+        throw WifiError('La clé de @' + me + ' sur le serveur n\'est plus celle de ce téléphone (connexion sur un autre appareil ?). Reconnecte-toi ici avec ton code secret pour reprendre la main.');
+      }
+      var actual = await pbkdf2(code, unb64(entry.salt || ''),
+        entry.iter || PBKDF2_ITERATIONS);
+      if (!constantTimeEquals(unb64(entry.hash || ''), actual)) {
+        throw WifiError('Code secret actuel incorrect pour @' + me + '.');
+      }
+      return entry;
     }
 
-    // Rafraîchit nom/avatar/feat d'un contact (GET dir), throttlé :
-    // sans force, un cache de moins d'1 minute est rendu tel quel.
-    // Clé changée non acceptée : même erreur keyChanged que
-    // lookupPublicKey, et le profil n'est pas mis en cache.
+    // Change le code secret : ancien vérifié, nouveau sel + hash,
+    // clés/nom/avatar inchangés, feat:3.
+    async function changeCode(currentCode, newCode) {
+      var err = validateCode(newCode);
+      if (err) throw WifiError(err);
+      var entry = await verifyMyCode(currentCode);
+      var salt = randomBytes(16);
+      entry.salt = b64(salt);
+      entry.hash = b64(await pbkdf2(newCode, salt, PBKDF2_ITERATIONS));
+      entry.iter = PBKDF2_ITERATIONS;
+      entry.feat = FEAT;
+      await putJson('dir/' + myPseudo(), entry);
+      var check = await getJson('dir/' + myPseudo());
+      if (!check || check.hash !== entry.hash
+          || check.pub !== identity().pub) {
+        throw WifiError('Le changement de code n\'a pas pu être confirmé sur le serveur. Réessaie.');
+      }
+    }
+
+    // Change mon @ : mêmes clés, même hash de code, même
+    // nom/avatar copiés dans dir/<nouveau> (feat:3,
+    // movedFrom=<ancien>), inbox/<nouveau> vide, ack copié, puis
+    // dir/<ancien> devient une redirection sans pub ni hash
+    // (ancien @ non réutilisable). L'historique local et les
+    // discussions ne bougent pas ; l'ancien pseudo est gardé en
+    // local pour drainer inbox/<ancien> (anciennes applis).
+    // Reprise possible si un essai précédent a créé dir/<nouveau>
+    // sans aller jusqu'à la redirection.
+    async function changePseudo(newPseudo, currentCode) {
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      newPseudo = normalizePseudo(newPseudo);
+      var err = validatePseudo(newPseudo);
+      if (err) throw WifiError(err);
+      if (newPseudo === me) {
+        throw WifiError('C\'est déjà ton pseudo actuel.');
+      }
+      var entry = await verifyMyCode(currentCode);
+      var existing = await getJson('dir/' + newPseudo);
+      var resume = existing != null && existing.pub === identity().pub
+        && normalizePseudo(existing.movedFrom || '') === me
+        && existing.hash === entry.hash;
+      if (existing != null && !resume) {
+        if (existing.movedTo) {
+          throw WifiError('Le pseudo @' + newPseudo + ' est l\'ancien pseudo de @'
+            + normalizePseudo(existing.movedTo)
+            + ' : il ne peut pas être réutilisé. Choisis-en un autre.');
+        }
+        throw WifiError('Le pseudo @' + newPseudo + ' est déjà pris. Choisis-en un autre.');
+      }
+      if (!resume) {
+        var newEntry = {
+          v: 1, salt: entry.salt, hash: entry.hash,
+          iter: entry.iter || PBKDF2_ITERATIONS, pub: entry.pub,
+          created: entry.created || Date.now(),
+          feat: FEAT, movedFrom: me
+        };
+        if (entry.name) newEntry.name = entry.name;
+        if (entry.avatar) newEntry.avatar = entry.avatar;
+        await putJson('dir/' + newPseudo, newEntry);
+        // Anti-course : relire et vérifier que c'est bien mon
+        // entrée (même modèle que register, MantleDB n'a pas de
+        // création conditionnelle).
+        var check = await getJson('dir/' + newPseudo);
+        if (check == null || check.pub !== identity().pub
+            || check.hash !== entry.hash
+            || normalizePseudo(check.movedFrom || '') !== me) {
+          throw WifiError('Le pseudo @' + newPseudo + ' vient d\'être pris par quelqu\'un d\'autre. Choisis-en un autre.');
+        }
+      }
+      var newBox = await getJson('inbox/' + newPseudo);
+      if (newBox == null) {
+        await putJson('inbox/' + newPseudo, { v: 1, msgs: [] });
+      }
+      var myAck = await getJson('ack/' + me);
+      await putJson('ack/' + newPseudo,
+        { ids: (myAck && myAck.ids) || [] });
+      await putJson('dir/' + me, {
+        v: 1, movedTo: newPseudo, feat: FEAT, movedAt: Date.now()
+      });
+      var pair = { pub: identity().pub, priv: identity().priv };
+      saveIdentity(newPseudo, pair);
+      rememberOldPseudo(me);
+      saveAlias(me, newPseudo);
+      await pinKey(newPseudo, pair.pub);
+      return newPseudo;
+    }
+
+    // Déconnexion locale : efface pseudo, clés, nom/avatar
+    // propres et ancien pseudo. Préserve l'historique
+    // (pm_convs, pm_thread_*), les épinglages et les profils des
+    // contacts. Reconnexion possible avec @ + code secret (les
+    // non-lus chiffrés pour l'ancienne clé seront illisibles,
+    // comme toute reconnexion).
+    function logout() {
+      var me = myPseudo();
+      clearKey('pm_identity');
+      clearKey('pm_my_profile');
+      clearKey('pm_old_pseudo');
+      clearKey('pm_old_pseudos');
+      clearKey('pm_dir_refresh');
+      if (me) {
+        clearKey('pm_pub_' + me);
+        var pins = loadJson('pm_pins', {});
+        if (pins[me]) {
+          delete pins[me];
+          saveJson('pm_pins', pins);
+        }
+      }
+    }
+
+    async function lookupPublicKey(pseudo, forcePin) {
+      var resolved = await resolveDestination(pseudo);
+      if (resolved.entry == null) return null;
+      return acceptResolvedKey(pseudo, resolved, forcePin);
+    }
+
+    // Rafraîchit nom/avatar/feat d'un contact (GET dir, suit
+    // movedTo), throttlé : sans force, un cache de moins
+    // d'1 minute est rendu tel quel. Clé changée non acceptée :
+    // même erreur keyChanged que lookupPublicKey, et le profil
+    // n'est pas mis en cache. Le profil rendu porte pseudo =
+    // destination réelle (différent si le contact a changé de @).
     async function refreshContactProfile(pseudo, force) {
       var cached = contactProfile(pseudo);
       if (!force && cached.at
           && Date.now() - cached.at < PROFILE_REFRESH_MS) {
+        cached.pseudo = resolveLocalAlias(pseudo);
         return cached;
       }
-      var entry = await getJson('dir/' + pseudo);
-      if (entry == null) return cached;
-      var pub = entry.pub || '';
-      if (pub) {
-        var pins = loadJson('pm_pins', {});
-        var pinned = pins[pseudo] || '';
-        var fingerprint = await sha256Hex(pub);
-        if (pinned && pinned !== fingerprint) {
-          var err = WifiError('La clé de sécurité de @' + pseudo + ' a changé (nouveau téléphone ou réinstallation ?). Vérifie avec la personne avant de continuer.');
-          err.keyChanged = pseudo;
-          throw err;
-        }
-        await pinKey(pseudo, pub);
+      var resolved = await resolveDestination(pseudo);
+      if (resolved.entry == null) {
+        cached.pseudo = resolved.pseudo;
+        return cached;
       }
-      return cacheContactProfile(pseudo, entry);
+      await acceptResolvedKey(pseudo, resolved, false);
+      var profile = contactProfile(pseudo);
+      profile.pseudo = resolved.pseudo;
+      return profile;
     }
 
     // Au lancement avec une identité déjà présente : synchroniser
     // name/avatar locaux depuis le serveur et s'assurer que
-    // dir/<moi> a feat:2 (seulement si la clé publique du serveur
+    // dir/<moi> a feat:3 (seulement si la clé publique du serveur
     // est bien la mienne). Best effort, ne bloque pas l'appli.
     async function syncMyProfileOnLaunch() {
       try {
@@ -647,13 +909,18 @@
     }
 
     // Modifie mon entrée d'annuaire : GET, vérifie que pub est ma
-    // clé locale, applique mutate(entry), feat:2, PUT, cache local.
+    // clé locale, applique mutate(entry), feat:3, PUT, cache local.
     async function updateMyDirectory(mutate) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
       var entry = await getJson('dir/' + me);
       if (entry == null) {
         throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton code secret.');
+      }
+      if (entry.movedTo) {
+        throw WifiError('Ton pseudo a changé pour @'
+          + normalizePseudo(entry.movedTo)
+          + ' (autre appareil ?). Reconnecte-toi ici avec ce pseudo et ton code secret.');
       }
       if (!identity() || entry.pub !== identity().pub) {
         throw WifiError('La clé de @' + me + ' sur le serveur n\'est plus celle de ce téléphone (connexion sur un autre appareil ?). Reconnecte-toi ici avec ton code secret pour reprendre la main.');
@@ -697,7 +964,7 @@
         var entry = await getJson('dir/' + me);
         if (entry == null) return;
         if (identity().pub !== entry.pub) return;
-        entry.feat = FEAT; // ne jamais réécrire une entrée sans feat:2
+        entry.feat = FEAT; // ne jamais réécrire une entrée sans feat:3
         await putJson('dir/' + me, entry);
         storage.set('pm_dir_refresh', String(Date.now()));
       } catch (e) {}
@@ -787,10 +1054,12 @@
       if (changed) saveJson('pm_thread_' + pseudo, msgs);
       return changed;
     }
-    // Vérifie ack/<contact> et marque mes messages reçus.
+    // Vérifie ack/<destination réelle du contact> (suit movedTo)
+    // et marque mes messages reçus dans le fil local pseudo.
     // Retourne true si un statut a changé (à réafficher).
     async function checkAcks(pseudo) {
-      var ack = await getJson('ack/' + pseudo);
+      var resolved = await resolveDestination(pseudo);
+      var ack = await getJson('ack/' + resolved.pseudo);
       if (!ack || !ack.ids) return false;
       return markDelivered(pseudo, ack.ids);
     }
@@ -828,28 +1097,37 @@
     }
 
     // ---------- Envoi / réception ----------
+    // Destination réelle + clé d'un contact (suit movedTo,
+    // épinglage vérifié). Erreur claire si le pseudo n'existe pas.
+    async function resolveRecipient(to) {
+      var resolved = await resolveDestination(to);
+      var pub = resolved.entry == null ? null
+        : await acceptResolvedKey(to, resolved, false);
+      if (pub == null) {
+        throw WifiError('Le pseudo @' + to + ' n\'existe pas encore. Demande-lui d\'ouvrir Pixel Messages et de créer son pseudo.');
+      }
+      return { dest: resolved.pseudo, pub: pub };
+    }
+    // to = pseudo du fil local ; si le contact a changé de @,
+    // inbox/AAD/ack visent la destination réelle.
     async function sendMessage(to, id, text, date) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
-      var pub = storage.get('pm_pub_' + to) || '';
-      if (!pub) {
-        pub = await lookupPublicKey(to, false);
-        if (pub == null) {
-          throw WifiError('Le pseudo @' + to + ' n\'existe pas encore. Demande-lui d\'ouvrir Pixel Messages et de créer son pseudo.');
-        }
-      }
-      var sealed = await seal(text, pub, identity().priv, aad(me, to, id, date));
+      var recipient = await resolveRecipient(to);
+      var dest = recipient.dest;
+      var sealed = await seal(text, recipient.pub, identity().priv,
+        aad(me, dest, id, date));
       var msg = {
-        id: id, from: me, to: to, date: date,
+        id: id, from: me, to: dest, date: date,
         wk: sealed.wk, iv: sealed.iv, ct: sealed.ct,
         mac: sealed.mac, sig: sealed.sig
       };
       for (var attempt = 0; attempt < 3; attempt++) {
-        var box = await getJson('inbox/' + to);
+        var box = await getJson('inbox/' + dest);
         var msgs = (box && box.msgs) || [];
         var acked = {};
         try {
-          var ack = await getJson('ack/' + to);
+          var ack = await getJson('ack/' + dest);
           if (ack && ack.ids) {
             ack.ids.forEach(function (x) { acked[x] = true; });
             markDelivered(to, ack.ids); // accusé Reçu au passage
@@ -871,8 +1149,8 @@
         if (JSON.stringify(newBox).length > MAX_BOX_BYTES) {
           throw WifiError('Message trop long ou boîte de @' + to + ' pleine. Raccourcis le message ou attends qu\'il ouvre l\'appli.');
         }
-        await putJson('inbox/' + to, newBox);
-        var verifyBox = await getJson('inbox/' + to);
+        await putJson('inbox/' + dest, newBox);
+        var verifyBox = await getJson('inbox/' + dest);
         var present = verifyBox && (verifyBox.msgs || []).some(function (m) {
           return m && m.id === id;
         });
@@ -894,7 +1172,7 @@
           || Date.now() - profile.at >= PROFILE_REFRESH_MS) {
         profile = await refreshContactProfile(to, false);
       }
-      if (!(profile.feat >= FEAT)) return false;
+      if (!(profile.feat >= 2)) return false; // SEEN1 : feat>=2, inchangé
       var controlId = (typeof crypto !== 'undefined'
           && crypto.randomUUID)
         ? crypto.randomUUID()
@@ -907,16 +1185,6 @@
     }
 
     // ---------- Médias chiffrés MEDIA1 (miroir de Wifi.java) ----------
-    async function recipientPub(to) {
-      var pub = storage.get('pm_pub_' + to) || '';
-      if (!pub) {
-        pub = await lookupPublicKey(to, false);
-        if (pub == null) {
-          throw WifiError('Le pseudo @' + to + ' n\'existe pas encore. Demande-lui d\'ouvrir Pixel Messages et de créer son pseudo.');
-        }
-      }
-      return pub;
-    }
 
     // Envoie un média (octets déjà compressés) : morceaux chiffrés
     // d'abord, manifeste ensuite via la boîte normale. Même id et
@@ -931,7 +1199,8 @@
       if (!data || data.length < 1 || data.length > MEDIA_MAX_BYTES) {
         throw WifiError('Fichier trop gros pour la messagerie Wi-Fi (240 Ko max après compression).');
       }
-      var pub = await recipientPub(to);
+      var recipient = await resolveRecipient(to);
+      var dest = recipient.dest;
       var encoded = b64(data);
       var chunks = Math.ceil(encoded.length / MEDIA_CHUNK_CHARS);
       if (chunks > MEDIA_MAX_CHUNKS) {
@@ -941,10 +1210,10 @@
         var part = encoded.substring(i * MEDIA_CHUNK_CHARS,
           Math.min(encoded.length, (i + 1) * MEDIA_CHUNK_CHARS));
         var chunkId = id + '-' + i;
-        var sealed = await seal(part, pub, identity().priv,
-          aad(me, to, chunkId, date));
-        await putJson('media/' + to + '/' + id + '/' + i, {
-          id: chunkId, from: me, to: to, date: date,
+        var sealed = await seal(part, recipient.pub, identity().priv,
+          aad(me, dest, chunkId, date));
+        await putJson('media/' + dest + '/' + id + '/' + i, {
+          id: chunkId, from: me, to: dest, date: date,
           wk: sealed.wk, iv: sealed.iv, ct: sealed.ct,
           mac: sealed.mac, sig: sealed.sig
         });
@@ -960,8 +1229,10 @@
     // Morceau absent / réseau : WifiError (on réessaiera, le
     // manifeste n'est pas marqué vu). Signature/MAC/taille faux :
     // erreur simple (message illisible, pas de boucle).
-    async function fetchMedia(from, kind, id, chunks, expectedBytes, date) {
-      var me = myPseudo();
+    // dest = boîte où le manifeste est arrivé (mon pseudo actuel
+    // ou un ancien pseudo drainé) : media/<dest>/... et AAD to=dest.
+    async function fetchMedia(from, kind, id, chunks, expectedBytes, date, dest) {
+      var me = dest || myPseudo();
       var senderPub = storage.get('pm_pub_' + from) || '';
       if (!senderPub) senderPub = await lookupPublicKey(from, false);
       if (senderPub == null) throw WifiError('Expéditeur inconnu.');
@@ -984,85 +1255,119 @@
       return data;
     }
 
+    // Relève inbox/<moi> et inbox/<anciens pseudos à moi>
+    // (messages d'anciennes applis écrivant encore à l'ancien @ :
+    // AAD to = boîte d'arrivée, média sous media/<boîte>/...).
+    // Un expéditeur ayant changé de @ rejoint son fil existant
+    // si l'alias inverse est connu (ou appris via movedFrom).
     async function receiveMessages(openPseudo) {
       var changed = [];
       var me = myPseudo();
       if (!me) return changed;
-      var box = await getJson('inbox/' + me);
-      if (box == null || !box.msgs) return changed;
+      var boxes = [me].concat(myOldPseudos());
       var seen = loadJson('pm_seen', []);
       var seenSet = {};
       seen.forEach(function (x) { seenSet[x] = true; });
       var seenChanged = false;
-      for (var i = 0; i < box.msgs.length; i++) {
-        var m = box.msgs[i];
-        if (!m || !m.id || !m.from) continue;
-        if (seenSet[m.id]) continue;
-        if (m.from === me) { seenSet[m.id] = true; seenChanged = true; continue; }
-        var senderPub = storage.get('pm_pub_' + m.from) || '';
-        try {
-          if (!senderPub) senderPub = await lookupPublicKey(m.from, false);
-          if (senderPub == null) continue;
-          var text = await open(m, identity().priv, senderPub,
-            aad(m.from, me, m.id, m.date));
-          var isOpen = m.from === openPseudo;
-          var seenReceipt = parseSeen(text);
-          if (seenReceipt) {
-            // Accusé Vu : pas de bulle, pas de non-lu, pas de
-            // notification. Mes messages envoyés jusqu'à cette
-            // date passent Vu (et Reçu). Forme invalide : ignoré
-            // de la même façon, jamais affiché.
-            if (!seenReceipt.invalid
-                && markSeenUpTo(m.from, seenReceipt.date)
-                && receiptUpdates.indexOf(m.from) < 0) {
-              receiptUpdates.push(m.from);
+      for (var b = 0; b < boxes.length; b++) {
+        var boxPseudo = boxes[b];
+        var box = await getJson('inbox/' + boxPseudo);
+        if (box == null || !box.msgs) continue;
+        for (var i = 0; i < box.msgs.length; i++) {
+          var m = box.msgs[i];
+          if (!m || !m.id || !m.from) continue;
+          if (seenSet[m.id]) continue;
+          if (boxes.indexOf(m.from) >= 0) {
+            seenSet[m.id] = true; seenChanged = true; continue;
+          }
+          var threadPseudo = m.from;
+          try {
+            var senderPub = storage.get('pm_pub_' + m.from) || '';
+            var knownThread = loadConvs().some(function (c) {
+              return c.pseudo === m.from;
+            }) || loadThread(m.from).length > 0;
+            if (!senderPub || !knownThread) {
+              // Lookup suit movedTo et apprend movedFrom : c'est
+              // ce qui rattache un nouveau @ au fil de l'ancien.
+              var lookedUp = await lookupPublicKey(m.from, false);
+              if (lookedUp) senderPub = lookedUp;
             }
-          } else {
-          var manifest = parseMediaManifest(text); // texte ou média
-          if (manifest && !manifest.invalid) {
-            // Manifeste MEDIA1 : télécharger les morceaux chiffrés,
-            // réassembler, aperçu Photo / Message vocal. Échec
-            // réseau ou morceau manquant (WifiError) : on ne marque
-            // pas vu, réessai au prochain tour (comme Android).
-            var data;
-            try {
-              data = await fetchMedia(m.from, manifest.kind, m.id,
-                manifest.chunks, manifest.bytes, m.date);
-            } catch (eMedia) {
-              if (eMedia.name === 'WifiError') continue;
-              throw eMedia;
+            if (!senderPub) continue;
+            threadPseudo = threadPseudoFor(m.from);
+            var text = await open(m, identity().priv, senderPub,
+              aad(m.from, boxPseudo, m.id, m.date));
+            var isOpen = threadPseudo === openPseudo;
+            var seenReceipt = parseSeen(text);
+            if (seenReceipt) {
+              // Accusé Vu : pas de bulle, pas de non-lu, pas de
+              // notification. Mes messages envoyés jusqu'à cette
+              // date passent Vu (et Reçu). Forme invalide : ignoré
+              // de la même façon, jamais affiché.
+              if (!seenReceipt.invalid
+                  && markSeenUpTo(threadPseudo, seenReceipt.date)
+                  && receiptUpdates.indexOf(threadPseudo) < 0) {
+                receiptUpdates.push(threadPseudo);
+              }
+            } else {
+              var manifest = parseMediaManifest(text); // texte ou média
+              if (manifest && !manifest.invalid) {
+                // Manifeste MEDIA1 : télécharger les morceaux
+                // chiffrés, réassembler, aperçu Photo / Message
+                // vocal. Échec réseau ou morceau manquant
+                // (WifiError) : on ne marque pas vu, réessai au
+                // prochain tour (comme Android).
+                var data;
+                try {
+                  data = await fetchMedia(m.from, manifest.kind, m.id,
+                    manifest.chunks, manifest.bytes, m.date, boxPseudo);
+                } catch (eMedia) {
+                  if (eMedia.name === 'WifiError') continue;
+                  throw eMedia;
+                }
+                addLocalMedia(threadPseudo, m.id, manifest.kind,
+                  mediaDataUrl(manifest.kind, data), manifest.dur,
+                  m.date, false, false);
+                touchConv(threadPseudo, mediaPreview(manifest.kind),
+                  m.date, isOpen ? 0 : 1, isOpen);
+              } else if (manifest) {
+                throw new Error('manifeste média invalide');
+              } else {
+                addLocalMessage(threadPseudo, m.id, text, m.date,
+                  false, false);
+                touchConv(threadPseudo, text, m.date,
+                  isOpen ? 0 : 1, isOpen);
+              }
+              if (changed.indexOf(threadPseudo) < 0) {
+                changed.push(threadPseudo);
+              }
             }
-            addLocalMedia(m.from, m.id, manifest.kind,
-              mediaDataUrl(manifest.kind, data), manifest.dur,
+          } catch (e) {
+            if (e.name === 'WifiError') throw e;
+            addLocalMessage(threadPseudo, m.id,
+              '[message illisible : il a peut-être été envoyé avant un changement de téléphone]',
               m.date, false, false);
-            touchConv(m.from, mediaPreview(manifest.kind), m.date,
-              isOpen ? 0 : 1, isOpen);
-          } else if (manifest) {
-            throw new Error('manifeste média invalide');
-          } else {
-            addLocalMessage(m.from, m.id, text, m.date, false, false);
-            touchConv(m.from, text, m.date, isOpen ? 0 : 1, isOpen);
+            var open2 = threadPseudo === openPseudo;
+            touchConv(threadPseudo, '[message illisible]', m.date,
+              open2 ? 0 : 1, open2);
+            if (changed.indexOf(threadPseudo) < 0) {
+              changed.push(threadPseudo);
+            }
           }
-          if (changed.indexOf(m.from) < 0) changed.push(m.from);
-          }
-        } catch (e) {
-          if (e.name === 'WifiError') throw e;
-          addLocalMessage(m.from, m.id,
-            '[message illisible : il a peut-être été envoyé avant un changement de téléphone]',
-            m.date, false, false);
-          var open2 = m.from === openPseudo;
-          touchConv(m.from, '[message illisible]', m.date, open2 ? 0 : 1, open2);
-          if (changed.indexOf(m.from) < 0) changed.push(m.from);
+          seenSet[m.id] = true;
+          seenChanged = true;
         }
-        seenSet[m.id] = true;
-        seenChanged = true;
       }
       if (seenChanged) {
         var ids = Object.keys(seenSet).slice(-500);
         saveJson('pm_seen', ids);
-        try {
-          await putJson('ack/' + me, { ids: ids.slice(-100) });
-        } catch (e) {}
+        // Accusé Reçu sous mon pseudo actuel et mes anciens :
+        // l'expéditeur à jour lit ack/<nouveau>, une ancienne
+        // appli lit encore ack/<ancien>.
+        for (var a = 0; a < boxes.length; a++) {
+          try {
+            await putJson('ack/' + boxes[a], { ids: ids.slice(-100) });
+          } catch (e) {}
+        }
       }
       return changed;
     }
@@ -1072,6 +1377,15 @@
       hasIdentity: function () { return !!myPseudo(); },
       register: register,
       login: login,
+      changePseudo: changePseudo,
+      changeCode: changeCode,
+      logout: logout,
+      oldPseudo: function () { return storage.get('pm_old_pseudo') || null; },
+      localAlias: resolveLocalAlias,
+      resolvePseudo: async function (pseudo) {
+        var resolved = await resolveDestination(pseudo);
+        return resolved.entry == null ? null : resolved.pseudo;
+      },
       lookupPublicKey: lookupPublicKey,
       pseudoExists: async function (pseudo) {
         return (await getJson('dir/' + pseudo)) != null;

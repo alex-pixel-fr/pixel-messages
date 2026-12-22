@@ -4,7 +4,8 @@
   var PM = window.PixelMessagesWifi;
   var storage = {
     get: function (k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
-    set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} }
+    set: function (k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+    remove: function (k) { try { localStorage.removeItem(k); } catch (e) {} }
   };
   var client = PM.createClient(storage);
   var currentView = 'onboarding';
@@ -16,7 +17,7 @@
   // qu'iOS laisse le JavaScript tourner ; après 2 minutes cachée on
   // ralentit à 15 s (iOS suspend de toute façon l'appli fermée :
   // sans serveur Web Push VAPID, pas de notification instantanée
-  // appli fermée, voir la carte Notifications dans Informations).
+  // appli fermée, voir la carte Notifications dans les Paramètres).
   var POLL_MS = 1500;
   var receiveInFlight = false;
   var firstReceiveDone = false;
@@ -87,9 +88,14 @@
     if (!openPseudo) return;
     var profile = client.contactProfile(openPseudo);
     $('title').textContent = profile.name || ('@' + openPseudo);
+    var alias = client.localAlias(openPseudo);
+    var pseudoLabel = alias !== openPseudo
+      ? '@' + openPseudo + ' → @' + alias : '@' + openPseudo;
     $('subtitle').textContent = profile.name
-      ? '@' + openPseudo + ' · Messagerie Wi-Fi / 4G'
-      : 'Messagerie Wi-Fi / 4G';
+      ? pseudoLabel + ' · Messagerie Wi-Fi / 4G'
+      : (alias !== openPseudo
+        ? pseudoLabel + ' · Messagerie Wi-Fi / 4G'
+        : 'Messagerie Wi-Fi / 4G');
     fillAvatarEl($('chatAvatar'), profile.name, openPseudo,
       profile.avatar);
   }
@@ -112,6 +118,15 @@
     });
     var back = view === 'new' || view === 'chat' || view === 'info';
     $('backBtn').classList.toggle('hidden', !back);
+    // Engrenage Paramètres à l'accueil (liste des discussions).
+    $('settingsBtn').classList.toggle('hidden', view !== 'list');
+    if (view === 'info') {
+      var hasId = client.hasIdentity();
+      ['changePseudoCard', 'changeCodeCard', 'logoutCard']
+        .forEach(function (id) {
+          $(id).classList.toggle('hidden', !hasId);
+        });
+    }
     $('chatAvatar').classList.toggle('hidden',
       !(view === 'chat' && openPseudo));
     if (view === 'chat' && openPseudo) {
@@ -120,7 +135,7 @@
       $('title').textContent = 'Nouvelle discussion';
       $('subtitle').textContent = '';
     } else if (view === 'info') {
-      $('title').textContent = 'Informations';
+      $('title').textContent = 'Paramètres';
       $('subtitle').textContent = '';
     } else {
       $('title').textContent = 'Pixel Messages';
@@ -149,13 +164,16 @@
     $('emptyList').classList.toggle('hidden', convs.length > 0);
     $('convList').innerHTML = convs.map(function (c) {
       var name = contactName(c.pseudo);
+      var alias = client.localAlias(c.pseudo);
+      var pseudoLabel = alias !== c.pseudo
+        ? '@' + c.pseudo + ' → @' + alias : '@' + c.pseudo;
       return '<li data-pseudo="' + esc(c.pseudo) + '">'
         + avatarHtml(c.pseudo)
         + '<div class="conv-main"><div class="conv-name">'
         + (name
-          ? esc(name) + ' <span class="conv-pseudo">@'
-            + esc(c.pseudo) + '</span>'
-          : '@' + esc(c.pseudo))
+          ? esc(name) + ' <span class="conv-pseudo">'
+            + esc(pseudoLabel) + '</span>'
+          : esc(pseudoLabel))
         + '</div>'
         + '<div class="conv-last">' + esc(c.lastBody || '') + '</div></div>'
         + '<div class="conv-side"><div class="conv-date">' + fmtDate(c.lastDate) + '</div>'
@@ -181,7 +199,8 @@
     var before = {};
     convs.forEach(function (c) {
       var p = client.contactProfile(c.pseudo);
-      before[c.pseudo] = p.name + '|' + p.avatar + '|' + p.feat;
+      before[c.pseudo] = p.name + '|' + p.avatar + '|' + p.feat
+        + '|' + client.localAlias(c.pseudo);
     });
     Promise.all(convs.map(function (c) {
       return client.refreshContactProfile(c.pseudo, false)
@@ -190,10 +209,219 @@
       listProfileRefreshInFlight = false;
       var changed = convs.some(function (c) {
         var p = client.contactProfile(c.pseudo);
-        return before[c.pseudo] !== p.name + '|' + p.avatar + '|' + p.feat;
+        return before[c.pseudo] !== p.name + '|' + p.avatar + '|' + p.feat
+          + '|' + client.localAlias(c.pseudo);
       });
       if (changed && currentView === 'list') renderList();
       if (changed && currentView === 'chat') renderChatHeader();
+    });
+  }
+
+
+  // ---------- Bulle vocale façon WhatsApp ----------
+  // Un élément <audio> global par id de message, remonté dans la
+  // nouvelle bulle à chaque re-render (polling) : la lecture en
+  // cours n'est jamais coupée. Un seul vocal à la fois.
+  var voicePlayers = {}; // id -> {audio, ui, dur, started}
+  var PLAY_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>';
+  var PAUSE_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M6 5h4v14H6zM14 5h4v14h-4z"/></svg>';
+  var MIC_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 15a3 3 0 0 0 3-3V6a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12h-2z"/></svg>';
+
+  // Barres déterministes : hash de l'id du message (même onde à
+  // chaque affichage, aucun décodage audio nécessaire).
+  function voiceBars(id) {
+    var h = 2166136261;
+    var str = String(id);
+    for (var i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    var bars = [];
+    for (var j = 0; j < 28; j++) {
+      h ^= h << 13; h ^= h >>> 17; h ^= h << 5;
+      var v = (h >>> 0) % 100;
+      // Enveloppe douce : plus haut au milieu qu'aux bords.
+      var envelope = 0.45 + 0.55 * Math.sin(Math.PI * (j + 0.5) / 28);
+      bars.push(Math.max(4, Math.round((5 + v * 0.22) * envelope)));
+    }
+    return bars;
+  }
+  function voiceAvatarHtml(m) {
+    var inner;
+    if (m.mine) {
+      var mine = client.myProfile();
+      var myPseudo = client.myPseudo() || '?';
+      inner = mine.avatar
+        ? '<img src="data:image/jpeg;base64,' + esc(mine.avatar) + '" alt="">'
+        : esc((mine.name || myPseudo).charAt(0));
+    } else {
+      var profile = client.contactProfile(openPseudo);
+      inner = profile.avatar
+        ? '<img src="data:image/jpeg;base64,' + esc(profile.avatar) + '" alt="">'
+        : esc((profile.name || openPseudo || '?').charAt(0));
+    }
+    return '<div class="voice-avatar-wrap">'
+      + '<div class="avatar voice-avatar">' + inner + '</div>'
+      + '<span class="voice-mic-badge">' + MIC_SVG + '</span></div>';
+  }
+  function voiceTicksHtml(m) {
+    if (!m.mine) return '';
+    if (m.pending) return '<span class="voice-ticks" title="Envoi…">&#128337;</span>';
+    if (m.seen) return '<span class="voice-ticks seen" title="Vu">&#10003;&#10003;</span>';
+    if (m.delivered) return '<span class="voice-ticks" title="Reçu">&#10003;&#10003;</span>';
+    return '<span class="voice-ticks" title="Envoyé">&#10003;</span>';
+  }
+  function voiceBubbleHtml(m, progress) {
+    var isAmr = m.media.indexOf('data:audio/amr') === 0;
+    var bars = voiceBars(m.id).map(function (height) {
+      return '<span class="bar" style="height:' + height + 'px"></span>';
+    }).join('');
+    return '<div class="bubble voice ' + (m.mine ? 'mine' : 'theirs')
+      + (m.pending ? ' pending' : '') + '" data-voice-id="' + esc(m.id) + '">'
+      + '<div class="voice-row">'
+      + '<button type="button" class="voice-play" '
+      + (isAmr ? 'disabled ' : '')
+      + 'aria-label="' + (isAmr
+        ? 'Message vocal illisible sur iPhone'
+        : 'Lire le message vocal') + '">' + PLAY_SVG + '</button>'
+      + '<div class="voice-main">'
+      + '<div class="voice-wave" role="slider" aria-label="Position du message vocal">'
+      + bars + '<span class="voice-cursor hidden"></span></div>'
+      + '<div class="voice-bottom">'
+      + '<span class="voice-dur">' + fmtDur(m.dur || 0) + '</span>'
+      + '<span class="voice-time">' + fmtTime(m.date)
+      + voiceTicksHtml(m) + '</span>'
+      + '</div></div>'
+      + voiceAvatarHtml(m)
+      + '</div>'
+      + (isAmr
+        ? '<div class="voice-note">Format AMR (Android) : Safari '
+          + 'iPhone ne sait pas le lire.</div>' : '')
+      + progress
+      + '</div>';
+  }
+  function syncVoiceUi(player) {
+    var ui = player.ui;
+    if (!ui || !document.contains(ui.root)) return;
+    var audio = player.audio;
+    var total = (isFinite(audio.duration) && audio.duration > 0)
+      ? audio.duration : player.dur;
+    var playing = !audio.paused && !audio.ended;
+    var elapsed = audio.ended ? 0 : audio.currentTime;
+    var fraction = total > 0 ? Math.min(1, elapsed / total) : 0;
+    ui.playBtn.innerHTML = playing ? PAUSE_SVG : PLAY_SVG;
+    ui.playBtn.setAttribute('aria-label', playing
+      ? 'Mettre le message vocal en pause'
+      : 'Lire le message vocal');
+    // Durée écoulée pendant lecture/pause, totale sinon.
+    ui.durEl.textContent = fmtDur(
+      (playing || (player.started && !audio.ended)) ? elapsed : total);
+    var playedCount = Math.round(fraction * ui.bars.length);
+    ui.bars.forEach(function (bar, i) {
+      bar.classList.toggle('played', i < playedCount);
+    });
+    if (player.started && !audio.ended && fraction > 0) {
+      ui.cursor.classList.remove('hidden');
+      ui.cursor.style.left = (fraction * 100) + '%';
+    } else {
+      ui.cursor.classList.add('hidden');
+    }
+  }
+  function getVoicePlayer(m) {
+    var player = voicePlayers[m.id];
+    if (player) {
+      player.dur = m.dur || player.dur;
+      return player;
+    }
+    var audio = document.createElement('audio');
+    audio.preload = 'metadata';
+    audio.src = m.media;
+    audio.className = 'voice-audio-hidden';
+    player = { audio: audio, ui: null, dur: m.dur || 0, started: false };
+    voicePlayers[m.id] = player;
+    ['play', 'pause', 'timeupdate', 'ended', 'loadedmetadata',
+      'durationchange', 'seeked'].forEach(function (eventName) {
+      audio.addEventListener(eventName, function () {
+        if (eventName === 'play') {
+          player.started = true;
+          // Un seul vocal à la fois.
+          Object.keys(voicePlayers).forEach(function (otherId) {
+            var other = voicePlayers[otherId];
+            if (other !== player && !other.audio.paused) {
+              other.audio.pause();
+            }
+          });
+        }
+        if (eventName === 'ended') player.started = false;
+        syncVoiceUi(player);
+      });
+    });
+    return player;
+  }
+  // Après chaque renderChat : remonter l'audio global de chaque
+  // vocal dans sa nouvelle bulle et rebrancher boutons/onde.
+  function mountVoiceBubbles(msgs) {
+    var byId = {};
+    msgs.forEach(function (m) { byId[m.id] = m; });
+    Array.prototype.forEach.call(
+      document.querySelectorAll('.bubble.voice[data-voice-id]'),
+      function (root) {
+        var m = byId[root.getAttribute('data-voice-id')];
+        if (!m || !m.media
+            || m.media.indexOf('data:audio/amr') === 0) return;
+        var player = getVoicePlayer(m);
+        root.appendChild(player.audio); // déplace, ne recrée pas
+        player.ui = {
+          root: root,
+          playBtn: root.querySelector('.voice-play'),
+          wave: root.querySelector('.voice-wave'),
+          bars: Array.prototype.slice.call(
+            root.querySelectorAll('.voice-wave .bar')),
+          cursor: root.querySelector('.voice-cursor'),
+          durEl: root.querySelector('.voice-dur')
+        };
+        player.ui.playBtn.addEventListener('click', function () {
+          var audio = player.audio;
+          if (!audio.paused && !audio.ended) {
+            audio.pause();
+            return;
+          }
+          if (audio.ended) audio.currentTime = 0;
+          var promise = audio.play();
+          if (promise && promise.catch) {
+            promise.catch(function () {
+              toast('Ce message vocal ne peut pas être lu sur cet iPhone.');
+              syncVoiceUi(player);
+            });
+          }
+        });
+        player.ui.wave.addEventListener('click', function (ev) {
+          var audio = player.audio;
+          var total = (isFinite(audio.duration) && audio.duration > 0)
+            ? audio.duration : player.dur;
+          if (!total) return;
+          var rect = player.ui.wave.getBoundingClientRect();
+          if (!rect.width) return;
+          var ratio = (ev.clientX - rect.left) / rect.width;
+          ratio = Math.max(0, Math.min(1, ratio));
+          player.started = true;
+          try { audio.currentTime = ratio * total; } catch (e) {}
+          syncVoiceUi(player);
+        });
+        syncVoiceUi(player);
+      });
+  }
+  function stopAllVoices(clear) {
+    Object.keys(voicePlayers).forEach(function (id) {
+      var player = voicePlayers[id];
+      if (!player.audio.paused) player.audio.pause();
+      if (clear) {
+        player.audio.removeAttribute('src');
+        if (player.audio.parentNode) {
+          player.audio.parentNode.removeChild(player.audio);
+        }
+        delete voicePlayers[id];
+      }
     });
   }
 
@@ -209,17 +437,7 @@
         + (m.pending ? ' pending' : '') + '">' + inner + '</div>';
     }
     if (m.kind === 'voice' && m.media) {
-      var isAmr = m.media.indexOf('data:audio/amr') === 0;
-      inner = '<div class="voice-label">&#127908; Message vocal'
-        + (m.dur ? ' · ' + fmtDur(m.dur) : '') + '</div>'
-        + '<audio controls preload="metadata" src="' + esc(m.media)
-        + '"></audio>'
-        + (isAmr
-          ? '<div class="voice-label">Format AMR (Android) : Safari '
-            + 'iPhone ne sait pas le lire.</div>' : '')
-        + progress;
-      return '<div class="bubble media ' + cls
-        + (m.pending ? ' pending' : '') + '">' + inner + '</div>';
+      return voiceBubbleHtml(m, progress);
     }
     return '<div class="bubble ' + cls + (m.pending ? ' pending' : '') + '">'
       + esc(m.body) + '</div>';
@@ -240,6 +458,8 @@
     msgs.forEach(function (m) { if (m.mine) lastMineId = m.id; });
     $('messages').innerHTML = msgs.map(function (m) {
       var cls = m.mine ? 'mine' : 'theirs';
+      // Vocal : heure + coches sont dans la bulle (façon WhatsApp).
+      if (m.kind === 'voice' && m.media) return bubbleHtml(m);
       var meta = fmtTime(m.date);
       if (m.mine && m.id === lastMineId) {
         meta += ' · ' + statusText(m);
@@ -249,6 +469,7 @@
       return bubbleHtml(m)
         + '<div class="msg-meta ' + cls + '">' + meta + '</div>';
     }).join('');
+    mountVoiceBubbles(msgs);
     Array.prototype.forEach.call(
       document.querySelectorAll('.chat-photo'), function (img) {
         img.addEventListener('click', function () {
@@ -267,7 +488,7 @@
   // navigator.setAppBadge si iOS le permet. Appli fermée, iOS
   // exige PWA installée (16.4+) + Web Push serveur VAPID : sans
   // serveur, pas de notification instantanée (documenté dans
-  // Informations et README-INSTALLATION.md).
+  // les Paramètres et README-INSTALLATION.md).
   function totalUnread() {
     var total = 0;
     client.loadConvs().forEach(function (c) { total += c.unread || 0; });
@@ -762,6 +983,92 @@
     busy(false);
   }
 
+  // ---------- Paramètres : pseudo, code, déconnexion ----------
+  async function doChangePseudo() {
+    if (!client.hasIdentity()) {
+      return toast('Crée d\'abord ton pseudo, puis reviens ici.');
+    }
+    var pseudo = PM.normalizePseudo($('newPseudo').value);
+    var code = $('changePseudoCode').value;
+    var err = PM.validatePseudo(pseudo) || PM.validateCode(code);
+    if (err) return toast(err);
+    if (pseudo === client.myPseudo()) {
+      return toast('C\'est déjà ton pseudo actuel.');
+    }
+    if (!confirm('Changer ton pseudo @' + client.myPseudo()
+        + ' en @' + pseudo + ' ?\n\n'
+        + 'Ton historique, tes clés, ton nom et ta photo ne changent pas. '
+        + 'L\'ancien pseudo ne pourra plus être réutilisé. '
+        + 'Les contacts qui ont l\'appli à jour et écrivent à l\'ancien '
+        + 'arriveront sur le nouveau, mais préviens quand même tes contacts.')) {
+      return;
+    }
+    busy(true);
+    try {
+      var oldPseudo = client.myPseudo();
+      await client.changePseudo(pseudo, code);
+      $('newPseudo').value = '';
+      $('changePseudoCode').value = '';
+      renderMyProfile();
+      $('myPseudoInfo').textContent = 'Ton pseudo : @' + client.myPseudo();
+      toast('Pseudo changé : @' + oldPseudo + ' → @' + pseudo
+        + '. Préviens tes contacts de ton nouveau pseudo.', 9000);
+    } catch (e) { toast(e.message); }
+    busy(false);
+  }
+  async function doChangeCode() {
+    if (!client.hasIdentity()) {
+      return toast('Crée d\'abord ton pseudo, puis reviens ici.');
+    }
+    var oldCode = $('oldCode').value;
+    var newCode = $('newCode').value;
+    var err = PM.validateCode(oldCode) || PM.validateCode(newCode);
+    if (err) return toast(err);
+    if (newCode !== $('newCode2').value) {
+      return toast('Les deux nouveaux codes secrets ne sont pas identiques.');
+    }
+    busy(true);
+    try {
+      await client.changeCode(oldCode, newCode);
+      $('oldCode').value = '';
+      $('newCode').value = '';
+      $('newCode2').value = '';
+      toast('Code secret changé. Utilise le nouveau pour te reconnecter.');
+    } catch (e) { toast(e.message); }
+    busy(false);
+  }
+  function doLogout() {
+    if (!client.hasIdentity()) return;
+    if (!confirm('Se déconnecter de @' + client.myPseudo() + ' ?\n\n'
+        + 'Tu pourras te reconnecter avec ton pseudo et ton code secret. '
+        + 'L\'historique reste sur cet iPhone. '
+        + 'Les messages non lus chiffrés pour ta clé actuelle deviendront '
+        + 'illisibles après la reconnexion.')) {
+      return;
+    }
+    stopPolling();
+    stopAllVoices(true);
+    if (recorder) finishRecording(true);
+    openPseudo = null;
+    client.logout();
+    ['newPseudo', 'changePseudoCode', 'oldCode', 'newCode', 'newCode2',
+      'profileName', 'loginCode', 'createCode', 'createCode2']
+      .forEach(function (id) { $(id).value = ''; });
+    $('loginPseudo').value = '';
+    $('createBox').classList.remove('hidden');
+    $('loginBox').classList.add('hidden');
+    lastBadgeTotal = 0;
+    document.title = 'Pixel Messages';
+    try {
+      if (navigator.clearAppBadge) {
+        var r = navigator.clearAppBadge();
+        if (r && r.catch) r.catch(function () {});
+      }
+    } catch (e) {}
+    show('onboarding');
+    toast('Déconnecté. Reconnecte-toi avec ton pseudo et ton code secret quand tu veux.');
+  }
+
   async function doStartChat() {
     var pseudo = PM.normalizePseudo($('contactPseudo').value);
     var err = PM.validatePseudo(pseudo);
@@ -777,16 +1084,33 @@
         busy(false);
         return;
       }
-      client.touchConv(pseudo, null, 0, 0, false);
+      // Ancien @ d'un contact ayant changé de pseudo : ouvrir le
+      // fil existant s'il y en a un, sinon le nouveau pseudo.
+      var resolved = client.localAlias(pseudo);
+      var hasThread = client.loadConvs().some(function (c) {
+        return c.pseudo === pseudo;
+      }) || client.loadThread(pseudo).length > 0;
+      var target = hasThread ? pseudo : resolved;
+      if (resolved !== pseudo) {
+        toast('@' + pseudo + ' a changé de pseudo : c\'est maintenant @'
+          + resolved + '.');
+      }
+      if (target === client.myPseudo()) {
+        busy(false);
+        return toast('C\'est ton propre pseudo. Rentre celui de l\'autre personne.');
+      }
+      client.touchConv(target, null, 0, 0, false);
       busy(false);
-      openChat(pseudo);
+      openChat(target);
     } catch (e) {
       busy(false);
       if (e.keyChanged && confirm(e.message + '\n\nAccepter la nouvelle clé ?')) {
         try {
           await client.lookupPublicKey(pseudo, true);
-          client.touchConv(pseudo, null, 0, 0, false);
-          openChat(pseudo);
+          var target2 = client.loadThread(pseudo).length > 0
+            ? pseudo : client.localAlias(pseudo);
+          client.touchConv(target2, null, 0, 0, false);
+          openChat(target2);
           return;
         } catch (e2) { toast(e2.message); return; }
       }
@@ -1270,20 +1594,30 @@
   });
   $('backBtn').addEventListener('click', function () {
     if (recorder) finishRecording(true);
+    stopAllVoices(false);
     $('emojiPanel').classList.add('hidden');
     openPseudo = null;
+    if (!client.hasIdentity()) {
+      show('onboarding');
+      return;
+    }
     show('list');
     renderList();
     updateBadge();
     receive(false);
   });
-  $('infoBtn').addEventListener('click', function () {
+  function openSettings() {
     $('myPseudoInfo').textContent = client.myPseudo()
       ? 'Ton pseudo : @' + client.myPseudo() : '';
     renderMyProfile();
     updateNotifUi();
     show('info');
-  });
+  }
+  $('infoBtn').addEventListener('click', openSettings);
+  $('settingsBtn').addEventListener('click', openSettings);
+  $('changePseudoBtn').addEventListener('click', doChangePseudo);
+  $('changeCodeBtn').addEventListener('click', doChangeCode);
+  $('logoutBtn').addEventListener('click', doLogout);
   $('saveNameBtn').addEventListener('click', doSaveName);
   $('avatarBtn').addEventListener('click', function () {
     $('avatarInput').click();
@@ -1339,7 +1673,7 @@
   if (client.hasIdentity()) {
     show('list');
     renderList();
-    // Identité déjà présente : feat:2 dans dir/<moi> si besoin et
+    // Identité déjà présente : feat:3 dans dir/<moi> si besoin et
     // nom/photo locaux synchronisés depuis le serveur.
     client.syncMyProfileOnLaunch().then(function () {
       if (currentView === 'info') renderMyProfile();

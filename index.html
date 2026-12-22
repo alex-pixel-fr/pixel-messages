@@ -24,7 +24,10 @@
   </div>
   <button id="notifBellBtn" class="icon-btn" type="button"
     aria-label="Notifications" title="Notifications">&#128276;</button>
-  <button id="infoBtn" class="icon-btn" aria-label="Informations">i</button>
+  <button id="settingsBtn" class="icon-btn hidden" type="button"
+    aria-label="Paramètres" title="Paramètres">&#9881;</button>
+  <button id="infoBtn" class="icon-btn" type="button"
+    aria-label="Paramètres" title="Paramètres">i</button>
 </header>
 
 <div id="installHint" class="hidden">
@@ -136,7 +139,7 @@
     </div>
   </section>
 
-  <!-- Informations / limites -->
+  <!-- Paramètres : profil, pseudo, code, notifications, limites -->
   <section id="viewInfo" class="view hidden">
     <div class="card">
       <h2>Mon profil</h2>
@@ -158,6 +161,51 @@
       <p class="hint">Ton nom et ta photo sont visibles par les
       personnes qui connaissent ton pseudo. La photo est réduite en
       petite vignette carrée avant l'envoi.</p>
+    </div>
+    <div class="card" id="changePseudoCard">
+      <h2>Changer mon pseudo @</h2>
+      <label>Nouveau pseudo
+        <input id="newPseudo" type="text" placeholder="@nouveau.pseudo"
+          autocapitalize="none" autocorrect="off" autocomplete="off">
+      </label>
+      <label>Code secret actuel
+        <input id="changePseudoCode" type="password" inputmode="numeric"
+          placeholder="••••••" autocomplete="current-password">
+      </label>
+      <p class="hint">Ton historique, tes clés, ton nom et ta photo ne
+      changent pas. L'ancien pseudo ne pourra plus être réutilisé,
+      ni par toi ni par quelqu'un d'autre. Les contacts qui ont
+      l'appli à jour et écrivent à ton ancien pseudo arriveront
+      automatiquement sur le nouveau ; cette appli continue aussi
+      de relever ton ancienne boîte pour les anciennes versions.
+      Préviens quand même tes contacts de ton nouveau pseudo.</p>
+      <button id="changePseudoBtn" class="primary" type="button">Changer mon pseudo</button>
+    </div>
+    <div class="card" id="changeCodeCard">
+      <h2>Changer le code secret</h2>
+      <label>Code secret actuel
+        <input id="oldCode" type="password" inputmode="numeric"
+          placeholder="••••••" autocomplete="current-password">
+      </label>
+      <label>Nouveau code secret (6 chiffres ou plus, c'est mieux)
+        <input id="newCode" type="password" inputmode="numeric"
+          placeholder="••••••" autocomplete="new-password">
+      </label>
+      <label>Répète le nouveau code secret
+        <input id="newCode2" type="password" inputmode="numeric"
+          placeholder="••••••" autocomplete="new-password">
+      </label>
+      <p class="hint">Le nouveau code servira à te reconnecter avec
+      ton pseudo. Tes discussions et tes clés ne changent pas.</p>
+      <button id="changeCodeBtn" class="primary" type="button">Changer le code secret</button>
+    </div>
+    <div class="card" id="logoutCard">
+      <h2>Se déconnecter</h2>
+      <p class="hint">Tu pourras te reconnecter avec ton pseudo et ton
+      code secret. L'historique reste sur cet iPhone. Attention :
+      les messages non lus chiffrés pour ta clé actuelle deviendront
+      illisibles après la reconnexion.</p>
+      <button id="logoutBtn" class="danger" type="button">Se déconnecter</button>
     </div>
     <div class="card">
       <h2>Notifications</h2>
@@ -194,15 +242,16 @@
         <li>Texte, photos et messages vocaux, chiffrés de bout en bout.
         Photo réduite à 1024 px maximum (environ 200 Ko), vocal de
         60 secondes maximum.</li>
-        <li>Un vocal envoyé depuis Android peut ne pas se lire sur
-        iPhone (format AMR non lu par Safari) ; un vocal enregistré
+        <li>Un vocal envoyé depuis Android ne se lit pas sur
+        iPhone (format AMR non lu par Safari, bouton désactivé dans
+        la bulle) ; un vocal enregistré
         ici part au format du navigateur (MP4/AAC le plus souvent).
         Pour enregistrer : appuie longtemps sur le micro, relâche
         pour envoyer, glisse vers le haut pendant l'appui pour
         annuler. Un appui court garde les boutons Annuler / Envoyer.</li>
         <li>Sous ton dernier message : Envoi… / Envoyé / Reçu / Vu.
         Le « Vu » n'est envoyé que si la personne a une version
-        récente (2.0) ; avec une ancienne version, tu verras
+        récente ; avec une ancienne version, tu verras
         seulement Envoyé / Reçu.</li>
         <li>Notifications locales quand l'appli est ouverte ou
         récemment en arrière-plan, recherche toutes les 1,5 secondes,
@@ -217,6 +266,14 @@
         pleine, l'autre devra attendre que tu ouvres l'appli.</li>
         <li>Messages chiffrés de bout en bout, mais pas faits pour les
         secrets très sensibles.</li>
+        <li>Tu peux changer ton pseudo @ dans les Paramètres
+        (engrenage) : historique et clés inchangés, ancien pseudo
+        non réutilisable, les contacts à jour qui écrivent à
+        l'ancien arrivent sur le nouveau. Préviens tes contacts.</li>
+        <li>Se déconnecter (Paramètres) efface ta session sur cet
+        iPhone mais garde l'historique ; reconnexion avec ton
+        pseudo et ton code secret, les non-lus chiffrés pour
+        l'ancienne clé deviennent illisibles.</li>
         <li>Ton pseudo et tes discussions sont gardés sur cet iPhone.
         Si tu effaces les données de Safari, tu devras te reconnecter
         avec ton pseudo et ton code secret.</li>
