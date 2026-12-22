@@ -113,13 +113,13 @@
 
   function show(view) {
     currentView = view;
-    ['Onboarding', 'List', 'New', 'Chat', 'Info'].forEach(function (v) {
+    ['Onboarding', 'List', 'Friends', 'New', 'Chat', 'Info'].forEach(function (v) {
       $('view' + v).classList.toggle('hidden', v.toLowerCase() !== view);
     });
-    var back = view === 'new' || view === 'chat' || view === 'info';
+    var back = view === 'new' || view === 'chat' || view === 'info' || view === 'friends';
     $('backBtn').classList.toggle('hidden', !back);
     // Engrenage Paramètres à l'accueil (liste des discussions).
-    $('settingsBtn').classList.toggle('hidden', view !== 'list');
+    $('settingsBtn').classList.toggle('hidden', view !== 'list' && view !== 'friends');
     if (view === 'info') {
       var hasId = client.hasIdentity();
       ['changePseudoCard', 'changeCodeCard', 'logoutCard']
@@ -131,6 +131,10 @@
       !(view === 'chat' && openPseudo));
     if (view === 'chat' && openPseudo) {
       renderChatHeader();
+    } else if (view === 'friends') {
+      $('title').textContent = 'Amis';
+      $('subtitle').textContent = client.myPseudo()
+        ? 'Ton pseudo : @' + client.myPseudo() : '';
     } else if (view === 'new') {
       $('title').textContent = 'Nouvelle discussion';
       $('subtitle').textContent = '';
@@ -188,6 +192,7 @@
       });
     });
     updateBadge();
+    renderFriends();
     refreshListProfiles(convs);
   }
 
@@ -217,6 +222,126 @@
     });
   }
 
+
+
+  // ---------- Amis ----------
+  var friendResults = [];
+  var friendQuery = '';
+  var lastFriendsFetchAt = 0;
+  function friendRowHtml(f, subtitle) {
+    var label = f.name || ('@' + f.pseudo);
+    var actions = '';
+    if (f.state === 'incoming') {
+      actions = '<button class="friend-btn" data-friend-action="accept"'
+        + ' data-pseudo="' + esc(f.pseudo) + '">Accepter</button>'
+        + '<button class="friend-btn secondary" data-friend-action="refuse"'
+        + ' data-pseudo="' + esc(f.pseudo) + '">Refuser</button>';
+    } else if (f.state === 'friend') {
+      actions = '<button class="friend-btn" data-friend-action="chat"'
+        + ' data-pseudo="' + esc(f.pseudo) + '">Discuter</button>';
+    } else if (f.state === 'outgoing') {
+      actions = '<span class="hint">En attente</span>';
+    } else {
+      actions = '<button class="friend-btn" data-friend-action="add"'
+        + ' data-pseudo="' + esc(f.pseudo) + '">Ajouter</button>';
+    }
+    return '<div class="friend-row">' + avatarHtml(f.pseudo)
+      + '<div class="conv-main"><div class="conv-name">' + esc(label)
+      + '</div><div class="conv-last">' + esc(subtitle) + '</div></div>'
+      + '<div class="friend-actions">' + actions + '</div></div>';
+  }
+  function bindFriendActions(root) {
+    Array.prototype.forEach.call(
+      root.querySelectorAll('[data-friend-action]'), function (btn) {
+        btn.addEventListener('click', async function () {
+          var pseudo = btn.getAttribute('data-pseudo');
+          var action = btn.getAttribute('data-friend-action');
+          if (action === 'chat') { openChat(pseudo); return; }
+          busy(true);
+          try {
+            if (action === 'add') {
+              await client.sendFriendRequest(pseudo);
+              toast('Demande envoyée à @' + pseudo + '.');
+            } else if (action === 'accept') {
+              await client.respondFriendRequest(pseudo, true);
+              toast('@' + pseudo + ' est maintenant ton ami.');
+            } else if (action === 'refuse') {
+              await client.respondFriendRequest(pseudo, false);
+              toast('Demande de @' + pseudo + ' refusée.');
+            }
+            renderFriends();
+          } catch (e) {
+            toast(e.message);
+          } finally {
+            busy(false);
+          }
+        });
+      });
+  }
+  function renderFriends() {
+    var pending = client.hasIdentity() ? client.pendingFriendCount() : 0;
+    var label = 'Amis' + (pending > 0 ? ' (' + pending + ')' : '');
+    $('friendsTabBtn').textContent = label;
+    $('friendsTabActive').textContent = label;
+    if (currentView !== 'friends') return;
+    $('friendResults').innerHTML = !friendQuery
+      ? '<p class="friend-empty">Tape un @pseudo ou un nom, '
+        + 'puis Chercher.</p>'
+      : (friendResults.length
+        ? friendResults.map(function (f) {
+            f.state = client.friendStateFor(f.pseudo);
+            return friendRowHtml(f, '@' + f.pseudo);
+          }).join('')
+        : '<p class="friend-empty">Aucun profil trouvé. Vérifie '
+          + 'le @pseudo ou le nom exact.</p>');
+    var incoming = client.incomingFriendRequests();
+    $('friendRequestsTitle').textContent = 'Demandes reçues'
+      + (incoming.length ? ' (' + incoming.length + ')' : '');
+    $('friendRequests').innerHTML = incoming.length
+      ? incoming.map(function (f) {
+          return friendRowHtml(f, '@' + f.pseudo + ' veut être ton ami');
+        }).join('')
+      : '<p class="friend-empty">Aucune demande en attente.</p>';
+    var myFriends = client.friends();
+    $('friendList').innerHTML = myFriends.length
+      ? myFriends.map(function (f) {
+          return friendRowHtml(f, '@' + f.pseudo);
+        }).join('')
+      : '<p class="friend-empty">Pas encore d\'amis. Recherche '
+        + 'un @pseudo ou un nom ci-dessus.</p>';
+    var outgoing = client.outgoingFriendRequests();
+    $('friendOutgoingCard').classList.toggle('hidden', !outgoing.length);
+    $('friendOutgoing').innerHTML = outgoing.map(function (f) {
+      return friendRowHtml(f, '@' + f.pseudo);
+    }).join('');
+    bindFriendActions($('viewFriends'));
+  }
+  async function doFriendSearch() {
+    friendQuery = $('friendSearch').value.trim();
+    busy(true);
+    try {
+      friendResults = await client.searchProfiles(friendQuery);
+      if (!friendResults.length) {
+        toast('Aucun profil trouvé pour « ' + friendQuery + ' ».');
+      }
+      renderFriends();
+    } catch (e) {
+      toast(e.message);
+    } finally {
+      busy(false);
+    }
+  }
+  async function fetchFriendsThrottled() {
+    if (!client.hasIdentity()) return;
+    var now = Date.now();
+    if (now - lastFriendsFetchAt < 15000) return;
+    lastFriendsFetchAt = now;
+    try {
+      var changed = await client.fetchFriendRequests();
+      if (changed) renderFriends();
+      else if (currentView === 'list') renderFriends();
+    } catch (e) {}
+  }
 
   // ---------- Bulle vocale façon WhatsApp ----------
   // Un élément <audio> global par id de message, remonté dans la
@@ -720,6 +845,25 @@
         if (currentView === 'chat') renderChat();
       }
       notifyNewMessages(changed, before, isFirstReceive);
+      fetchFriendsThrottled();
+      var keyPrompts = client.drainKeyChangedPrompts
+        ? client.drainKeyChangedPrompts() : [];
+      for (var kp = 0; kp < keyPrompts.length; kp++) {
+        var kcPseudo = keyPrompts[kp];
+        if (keyChangeDeclined[kcPseudo]) continue;
+        if (confirm('La clé de sécurité de @' + kcPseudo
+            + ' a changé (nouveau téléphone, réinstallation ou '
+            + 'reconnexion). Ses nouveaux messages sont gardés en '
+            + 'attente. Si c\'est bien cette personne, accepter '
+            + 'la nouvelle clé pour les relire ?')) {
+          try {
+            await client.lookupPublicKey(kcPseudo, true);
+            return receiveInner(showErrors);
+          } catch (e2) { if (showErrors) toast(e2.message); }
+        } else {
+          keyChangeDeclined[kcPseudo] = true;
+        }
+      }
       // Message arrivé discussion ouverte : accusé Vu tout de suite.
       if (changed.length) maybeSendSeen();
       return true;
@@ -798,7 +942,14 @@
     var pseudo = openPseudo;
     var msgs = client.loadThread(pseudo);
     var lastTheirs = null;
-    msgs.forEach(function (m) { if (!m.mine) lastTheirs = m; });
+    msgs.forEach(function (m) {
+      if (!m.mine && !m.unreadable
+          && !(typeof m.body === 'string'
+            && (m.body.indexOf('[message illisible') === 0
+              || m.body.charCodeAt(0) === 1))) {
+        lastTheirs = m;
+      }
+    });
     if (!lastTheirs) return;
     if (storage.get('pm_seen_sent_' + pseudo) === lastTheirs.id) return;
     if (Date.now() < (seenRetryAt[pseudo] || 0)) return;
@@ -1540,6 +1691,20 @@
   $('newBtn').addEventListener('click', function () {
     $('contactPseudo').value = '';
     show('new');
+  });
+  $('friendsTabBtn').addEventListener('click', function () {
+    show('friends');
+    renderFriends();
+    lastFriendsFetchAt = 0;
+    fetchFriendsThrottled();
+  });
+  $('discussionsTabBtn').addEventListener('click', function () {
+    show('list');
+    renderList();
+  });
+  $('friendSearchBtn').addEventListener('click', doFriendSearch);
+  $('friendSearch').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); doFriendSearch(); }
   });
   $('startChatBtn').addEventListener('click', doStartChat);
   $('sendBtn').addEventListener('click', doSend);

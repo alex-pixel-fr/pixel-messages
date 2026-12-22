@@ -50,7 +50,7 @@
   // Protocole 3.0 (identique au lot Android parallèle) : feat:3
   // écrit partout où feat:2 l'était. SEEN1 inchangé : envoyé dès
   // que le contact a feat >= 2.
-  var FEAT = 3;
+  var FEAT = 4;
   var MAX_REDIRECTS = 3; // sauts movedTo suivis au maximum
   var DISPLAY_NAME_MAX = 40;
   var AVATAR_MAX_B64 = 20000;
@@ -544,6 +544,47 @@
     // GET dir, pour le throttle de rafraîchissement).
     var profileWriteGen = 0; // évite qu'une synchro lente écrase un choix frais
     var receiptUpdates = []; // pseudos dont un Vu vient d'arriver
+    var keyChangedPrompts = []; // 2.9 : cles changees a proposer
+    function queueKeyChangedPrompt(pseudo) {
+      if (pseudo && keyChangedPrompts.indexOf(pseudo) < 0) {
+        keyChangedPrompts.push(pseudo);
+      }
+    }
+    function drainKeyChangedPrompts() {
+      var out = keyChangedPrompts;
+      keyChangedPrompts = [];
+      return out;
+    }
+    // 2.9 anti-boucle : retirer les anciens placeholders
+    // "[message illisible...]" (souvent des accusés Vu chiffrés
+    // pour une ancienne clé). Ni bulle en boucle, ni accusé Vu
+    // déclenché par un placeholder.
+    function cleanupUnreadablePlaceholders() {
+      var cleaned = [];
+      var convs = loadConvs();
+      var convsChanged = false;
+      convs.forEach(function (c) {
+        var msgs = loadThread(c.pseudo);
+        var kept = msgs.filter(function (m) {
+          return m.mine || !(m.unreadable
+            || (typeof m.body === 'string'
+              && m.body.indexOf('[message illisible') === 0));
+        });
+        if (kept.length === msgs.length) return;
+        saveJson('pm_thread_' + c.pseudo, kept);
+        if (typeof c.lastBody === 'string'
+            && c.lastBody.indexOf('[message illisible') === 0) {
+          var last = kept.length ? kept[kept.length - 1] : null;
+          c.lastBody = last ? last.body : '';
+          c.lastDate = last ? last.date : 0;
+          c.unread = 0;
+          convsChanged = true;
+        }
+        cleaned.push(c.pseudo);
+      });
+      if (convsChanged) saveJson('pm_convs', convs);
+      return cleaned;
+    }
     function myProfile() {
       var p = loadJson('pm_my_profile', null) || {};
       return {
@@ -904,6 +945,7 @@
           entry.feat = FEAT;
           await putJson('dir/' + me, entry);
         }
+        publishSearchIndex(false);
         return myProfile();
       } catch (e) { return null; }
     }
@@ -935,9 +977,11 @@
     }
     async function setDisplayName(name) {
       var clean = cleanDisplayName(name);
-      return updateMyDirectory(function (entry) {
+      var profile = await updateMyDirectory(function (entry) {
         if (clean) entry.name = clean; else delete entry.name;
       });
+      publishSearchIndex(true);
+      return profile;
     }
     // avatarB64 : JPEG base64 sans préfixe data:, 20000 car. max.
     async function setAvatar(avatarB64) {
@@ -1110,7 +1154,7 @@
     }
     // to = pseudo du fil local ; si le contact a changé de @,
     // inbox/AAD/ack visent la destination réelle.
-    async function sendMessage(to, id, text, date) {
+    async function sendMessage(to, id, text, date, control) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
       var recipient = await resolveRecipient(to);
@@ -1122,6 +1166,9 @@
         wk: sealed.wk, iv: sealed.iv, ct: sealed.ct,
         mac: sealed.mac, sig: sealed.sig
       };
+      // Marqueur en clair (contenu toujours chiffré) : un accusé
+      // illisible est jeté en silence, jamais affiché.
+      if (control) msg.ctl = 'seen';
       for (var attempt = 0; attempt < 3; attempt++) {
         var box = await getJson('inbox/' + dest);
         var msgs = (box && box.msgs) || [];
@@ -1180,7 +1227,7 @@
           + Math.random().toString(36).slice(2)
           + Math.random().toString(36).slice(2);
       var body = '\u0001SEEN1|' + lastSeenId + '|' + lastSeenDate;
-      await sendMessage(to, controlId, body, Date.now());
+      await sendMessage(to, controlId, body, Date.now(), true);
       return true;
     }
 
@@ -1264,6 +1311,9 @@
       var changed = [];
       var me = myPseudo();
       if (!me) return changed;
+      cleanupUnreadablePlaceholders().forEach(function (pseudo) {
+        if (changed.indexOf(pseudo) < 0) changed.push(pseudo);
+      });
       var boxes = [me].concat(myOldPseudos());
       var seen = loadJson('pm_seen', []);
       var seenSet = {};
@@ -1280,106 +1330,480 @@
           if (boxes.indexOf(m.from) >= 0) {
             seenSet[m.id] = true; seenChanged = true; continue;
           }
-          var threadPseudo = m.from;
+          var isControl = m.ctl === 'seen';
+          var threadPseudo = threadPseudoFor(m.from);
+          // Dedup par id dans l'historique local aussi.
+          if (loadThread(threadPseudo).some(function (lm) {
+            return lm.id === m.id;
+          })) {
+            seenSet[m.id] = true; seenChanged = true; continue;
+          }
+          var processed = true;
           try {
             var senderPub = storage.get('pm_pub_' + m.from) || '';
             var knownThread = loadConvs().some(function (c) {
               return c.pseudo === m.from;
             }) || loadThread(m.from).length > 0;
             if (!senderPub || !knownThread) {
-              // Lookup suit movedTo et apprend movedFrom : c'est
-              // ce qui rattache un nouveau @ au fil de l'ancien.
               var lookedUp = await lookupPublicKey(m.from, false);
               if (lookedUp) senderPub = lookedUp;
             }
-            if (!senderPub) continue;
-            threadPseudo = threadPseudoFor(m.from);
-            var text;
-            try {
-              text = await open(m, identity().priv, senderPub,
-                aad(m.from, boxPseudo, m.id, m.date));
-            } catch (eOpen) {
-              // Cle en cache perimee : relire l'annuaire. Cle
-              // differente non acceptee -> WifiError keyChanged,
-              // message NON marque vu, relu apres acceptation.
-              // Cle deja acceptee ailleurs -> reessai immediat.
-              var fresh = await lookupPublicKey(m.from, false);
-              if (!fresh || fresh === senderPub) throw eOpen;
-              text = await open(m, identity().priv, fresh,
-                aad(m.from, boxPseudo, m.id, m.date));
-            }
-            var isOpen = threadPseudo === openPseudo;
-            var seenReceipt = parseSeen(text);
-            if (seenReceipt) {
-              // Accusé Vu : pas de bulle, pas de non-lu, pas de
-              // notification. Mes messages envoyés jusqu'à cette
-              // date passent Vu (et Reçu). Forme invalide : ignoré
-              // de la même façon, jamais affiché.
-              if (!seenReceipt.invalid
-                  && markSeenUpTo(threadPseudo, seenReceipt.date)
-                  && receiptUpdates.indexOf(threadPseudo) < 0) {
-                receiptUpdates.push(threadPseudo);
-              }
+            if (!senderPub) {
+              processed = false;
             } else {
-              var manifest = parseMediaManifest(text); // texte ou média
-              if (manifest && !manifest.invalid) {
-                // Manifeste MEDIA1 : télécharger les morceaux
-                // chiffrés, réassembler, aperçu Photo / Message
-                // vocal. Échec réseau ou morceau manquant
-                // (WifiError) : on ne marque pas vu, réessai au
-                // prochain tour (comme Android).
-                var data;
-                try {
-                  data = await fetchMedia(m.from, manifest.kind, m.id,
-                    manifest.chunks, manifest.bytes, m.date, boxPseudo);
-                } catch (eMedia) {
-                  if (eMedia.name === 'WifiError') continue;
-                  throw eMedia;
-                }
-                addLocalMedia(threadPseudo, m.id, manifest.kind,
-                  mediaDataUrl(manifest.kind, data), manifest.dur,
-                  m.date, false, false);
-                touchConv(threadPseudo, mediaPreview(manifest.kind),
-                  m.date, isOpen ? 0 : 1, isOpen);
-              } else if (manifest) {
-                throw new Error('manifeste média invalide');
-              } else {
-                addLocalMessage(threadPseudo, m.id, text, m.date,
-                  false, false);
-                touchConv(threadPseudo, text, m.date,
-                  isOpen ? 0 : 1, isOpen);
+              threadPseudo = threadPseudoFor(m.from);
+              var text;
+              try {
+                text = await open(m, identity().priv, senderPub,
+                  aad(m.from, boxPseudo, m.id, m.date));
+              } catch (eOpen) {
+                var fresh = await lookupPublicKey(m.from, false);
+                if (!fresh || fresh === senderPub) throw eOpen;
+                text = await open(m, identity().priv, fresh,
+                  aad(m.from, boxPseudo, m.id, m.date));
               }
-              if (changed.indexOf(threadPseudo) < 0) {
-                changed.push(threadPseudo);
+              var isOpen = threadPseudo === openPseudo;
+              var seenReceipt = parseSeen(text);
+              if (seenReceipt) {
+                if (!seenReceipt.invalid
+                    && markSeenUpTo(threadPseudo, seenReceipt.date)
+                    && receiptUpdates.indexOf(threadPseudo) < 0) {
+                  receiptUpdates.push(threadPseudo);
+                }
+              } else {
+                var manifest = parseMediaManifest(text);
+                if (manifest && !manifest.invalid) {
+                  var data;
+                  try {
+                    data = await fetchMedia(m.from, manifest.kind,
+                      m.id, manifest.chunks, manifest.bytes, m.date,
+                      boxPseudo);
+                  } catch (eMedia) {
+                    if (eMedia.name === 'WifiError') {
+                      processed = false;
+                      data = null;
+                    } else {
+                      throw eMedia;
+                    }
+                  }
+                  if (data != null) {
+                    addLocalMedia(threadPseudo, m.id, manifest.kind,
+                      mediaDataUrl(manifest.kind, data),
+                      manifest.dur, m.date, false, false);
+                    touchConv(threadPseudo,
+                      mediaPreview(manifest.kind), m.date,
+                      isOpen ? 0 : 1, isOpen);
+                    if (changed.indexOf(threadPseudo) < 0) {
+                      changed.push(threadPseudo);
+                    }
+                  }
+                } else if (manifest) {
+                  throw new Error('manifeste média invalide');
+                } else if (typeof text === 'string'
+                    && text.charCodeAt(0) === 1) {
+                  // Contrôle inconnu : jamais affiché.
+                } else {
+                  addLocalMessage(threadPseudo, m.id, text, m.date,
+                    false, false);
+                  touchConv(threadPseudo, text, m.date,
+                    isOpen ? 0 : 1, isOpen);
+                  if (changed.indexOf(threadPseudo) < 0) {
+                    changed.push(threadPseudo);
+                  }
+                }
               }
             }
           } catch (e) {
-            if (e.name === 'WifiError') throw e;
-            addLocalMessage(threadPseudo, m.id,
-              '[message illisible : il a peut-être été envoyé avant un changement de téléphone]',
-              m.date, false, false);
-            var open2 = threadPseudo === openPseudo;
-            touchConv(threadPseudo, '[message illisible]', m.date,
-              open2 ? 0 : 1, open2);
-            if (changed.indexOf(threadPseudo) < 0) {
-              changed.push(threadPseudo);
+            if (e.keyChanged) {
+              // Vrai message gardé en attente sans bloquer les
+              // suivants ; accusé de contrôle jeté et acquitté.
+              queueKeyChangedPrompt(e.keyChanged);
+              processed = isControl;
+            } else if (e.name === 'WifiError') {
+              processed = false; // réseau/annuaire : réessai
+            } else {
+              // Illisible définitivement : jeté et acquitté en
+              // silence, aucune bulle, aucun accusé en retour.
+              processed = true;
             }
           }
-          seenSet[m.id] = true;
-          seenChanged = true;
+          if (processed) {
+            seenSet[m.id] = true;
+            seenChanged = true;
+          }
         }
       }
       if (seenChanged) {
         var ids = Object.keys(seenSet).slice(-500);
         saveJson('pm_seen', ids);
-        // Accusé Reçu sous mon pseudo actuel et mes anciens :
-        // l'expéditeur à jour lit ack/<nouveau>, une ancienne
-        // appli lit encore ack/<ancien>.
         for (var a = 0; a < boxes.length; a++) {
           try {
             await putJson('ack/' + boxes[a], { ids: ids.slice(-100) });
           } catch (e) {}
         }
+      }
+      return changed;
+    }
+
+    // ---------- Amis (feat=4, miroir de Wifi.java 2.8) ----------
+    // Demandes dans friends/<destinataire> : enveloppes chiffrees
+    // et signees (seal, AAD id prefixe "friend-"), clair JSON
+    // {v,type,from,to,date,name}. Types friend_request /
+    // friend_accept / friend_refuse. Anti-spam : boite 20 max, une
+    // demande en attente par expediteur, expiration 30 jours,
+    // signatures invalides jetees, refus = silence 30 jours,
+    // envoi 10 demandes/jour max et 24 h de pause apres un refus.
+    // Recherche par nom : index find/index {users:[{p,n,at}]}
+    // (pseudo + nom, deja publics dans dir), 200 profils max,
+    // chaque resultat reverifie dans l'annuaire.
+    function friendsState() {
+      var state = loadJson('pm_friends', {}) || {};
+      var me = myPseudo();
+      var owner = state.owner || '';
+      if (!me || (owner && owner !== me
+          && resolveLocalAlias(owner) !== me)) {
+        return { owner: me || '' };
+      }
+      state.owner = me;
+      return state;
+    }
+    function saveFriendsState(state) {
+      state.owner = myPseudo();
+      saveJson('pm_friends', state);
+    }
+    function friendSection(state, key) {
+      if (!state[key] || typeof state[key] !== 'object') state[key] = {};
+      return state[key];
+    }
+    function friendList(sectionKey, stateName) {
+      var section = friendSection(friendsState(), sectionKey);
+      return Object.keys(section).map(function (pseudo) {
+        var o = section[pseudo] || {};
+        var name = cleanDisplayName(o.name)
+          || contactProfile(pseudo).name;
+        return {
+          pseudo: pseudo, name: name,
+          date: o.date || 0, state: stateName
+        };
+      }).sort(function (a, b) {
+        return (a.name || a.pseudo).localeCompare(b.name || b.pseudo);
+      });
+    }
+    function friends() { return friendList('friends', 'friend'); }
+    function incomingFriendRequests() {
+      return friendList('incoming', 'incoming');
+    }
+    function outgoingFriendRequests() {
+      return friendList('outgoing', 'outgoing');
+    }
+    function pendingFriendCount() {
+      return incomingFriendRequests().length;
+    }
+    function friendStateFor(pseudo) {
+      var state = friendsState();
+      if (friendSection(state, 'friends')[pseudo]) return 'friend';
+      if (friendSection(state, 'incoming')[pseudo]) return 'incoming';
+      if (friendSection(state, 'outgoing')[pseudo]) return 'outgoing';
+      return '';
+    }
+    function normalizeSearch(raw) {
+      return String(raw || '').trim().toLowerCase()
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/\s+/g, ' ');
+    }
+    async function publishSearchIndex(force) {
+      try {
+        var me = myPseudo();
+        if (!me) return;
+        var last = parseInt(storage.get('pm_find_index_at') || '0', 10);
+        if (!force && Date.now() - last < 24 * 60 * 60 * 1000) return;
+        for (var attempt = 0; attempt < 3; attempt++) {
+          var index = await getJson('find/index');
+          var users = (index && index.users) || [];
+          var byPseudo = {};
+          var cutoff = Date.now() - 180 * 24 * 60 * 60 * 1000;
+          users.forEach(function (u) {
+            if (!u) return;
+            var p = normalizePseudo(u.p || '');
+            if (!p || p === me || (u.at || 0) < cutoff) return;
+            byPseudo[p] = u;
+          });
+          byPseudo[me] = {
+            p: me, n: myProfile().name, at: Date.now()
+          };
+          var list = Object.keys(byPseudo).map(function (p) {
+            return byPseudo[p];
+          }).sort(function (a, b) { return (b.at || 0) - (a.at || 0); })
+            .slice(0, 200);
+          await putJson('find/index', { v: 1, users: list });
+          var verify = await getJson('find/index');
+          var present = verify && (verify.users || []).some(function (u) {
+            return u && u.p === me;
+          });
+          if (present) {
+            storage.set('pm_find_index_at', String(Date.now()));
+            return;
+          }
+        }
+      } catch (e) {}
+    }
+    async function searchProfiles(rawQuery) {
+      var query = String(rawQuery || '').trim();
+      var needle = normalizeSearch(query.replace(/@/g, ''));
+      if (needle.length < 2) return [];
+      var me = myPseudo();
+      var candidates = [];
+      var addCandidate = function (p) {
+        if (p && candidates.indexOf(p) < 0) candidates.push(p);
+      };
+      var exact = normalizePseudo(query);
+      if (!validatePseudo(exact)) addCandidate(exact);
+      try {
+        var index = await getJson('find/index');
+        ((index && index.users) || []).forEach(function (u) {
+          if (!u) return;
+          var p = normalizePseudo(u.p || '');
+          if (p && (p.indexOf(needle) >= 0
+              || normalizeSearch(u.n).indexOf(needle) >= 0)) {
+            addCandidate(p);
+          }
+        });
+      } catch (e) {}
+      loadConvs().forEach(function (c) {
+        if (c.pseudo.indexOf(needle) >= 0
+            || normalizeSearch(contactProfile(c.pseudo).name)
+              .indexOf(needle) >= 0) {
+          addCandidate(c.pseudo);
+        }
+      });
+      friends().forEach(function (f) {
+        if (f.pseudo.indexOf(needle) >= 0
+            || normalizeSearch(f.name).indexOf(needle) >= 0) {
+          addCandidate(f.pseudo);
+        }
+      });
+      var out = [], done = {};
+      for (var i = 0; i < candidates.length && out.length < 20; i++) {
+        var candidate = candidates[i];
+        var resolved;
+        try {
+          resolved = await resolveDestination(candidate);
+        } catch (e) { continue; }
+        if (!resolved.entry) continue;
+        var real = resolved.pseudo;
+        if (real === me || done[real]) continue;
+        var name = cleanDisplayName(resolved.entry.name);
+        var matches = real.indexOf(needle) >= 0
+          || candidate.indexOf(needle) >= 0
+          || normalizeSearch(name).indexOf(needle) >= 0
+          || exact === candidate;
+        if (!matches) continue;
+        cacheContactProfile(real, resolved.entry);
+        done[real] = true;
+        out.push({
+          pseudo: real, name: name, date: 0,
+          state: friendStateFor(real)
+        });
+      }
+      return out;
+    }
+    async function sendFriendEnvelope(to, type) {
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      var resolved = await resolveDestination(to);
+      if (!resolved.entry) {
+        throw WifiError('Le pseudo @' + to + ' n\'existe pas encore. '
+          + 'Demande-lui d\'ouvrir Pixel Messages et de créer son pseudo.');
+      }
+      var real = resolved.pseudo;
+      var pub = resolved.entry.pub || '';
+      if (!pub) {
+        throw WifiError('Le profil de @' + to
+          + ' est incomplet sur le serveur.');
+      }
+      cacheContactProfile(real, resolved.entry);
+      var id = (typeof crypto !== 'undefined' && crypto.randomUUID)
+        ? crypto.randomUUID()
+        : 'friend-' + Date.now() + '-'
+          + Math.random().toString(36).slice(2);
+      var date = Date.now();
+      var plain = JSON.stringify({
+        v: 1, type: type, from: me, to: real, date: date,
+        name: myProfile().name
+      });
+      var sealed = await seal(plain, pub, identity().priv,
+        aad(me, real, 'friend-' + id, date));
+      var envelope = {
+        id: id, from: me, to: real, date: date,
+        wk: sealed.wk, iv: sealed.iv, ct: sealed.ct,
+        mac: sealed.mac, sig: sealed.sig
+      };
+      for (var attempt = 0; attempt < 3; attempt++) {
+        var box = await getJson('friends/' + real);
+        var reqs = (box && box.reqs) || [];
+        var cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+        var alreadyThere = false;
+        var kept = reqs.filter(function (e) {
+          if (!e) return false;
+          if (e.id === id) alreadyThere = true;
+          if ((e.date || 0) < cutoff) return false;
+          if (type === 'friend_request' && e.from === me) return false;
+          return true;
+        });
+        if (!alreadyThere) {
+          if (kept.length >= 20) {
+            throw WifiError('@' + real + ' a déjà beaucoup de '
+              + 'demandes en attente. Réessaie plus tard.');
+          }
+          kept.push(envelope);
+        }
+        await putJson('friends/' + real, { v: 1, reqs: kept });
+        var verify = await getJson('friends/' + real);
+        var present = verify && (verify.reqs || []).some(function (e) {
+          return e && e.id === id;
+        });
+        if (present) return;
+      }
+      throw WifiError('Demande impossible pour le moment, réessaie.');
+    }
+    async function sendFriendRequest(rawTo) {
+      var to = normalizePseudo(rawTo);
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      if (to === me) {
+        throw WifiError('Tu ne peux pas t\'ajouter toi-même.');
+      }
+      var state = friendsState();
+      if (friendSection(state, 'friends')[to]) {
+        throw WifiError('@' + to + ' est déjà ton ami.');
+      }
+      if (friendSection(state, 'incoming')[to]) {
+        await respondFriendRequest(to, true);
+        return;
+      }
+      if (friendSection(state, 'outgoing')[to]) {
+        throw WifiError('Demande déjà envoyée à @' + to + '.');
+      }
+      var refusedAt = friendSection(state, 'refusedBy')[to] || 0;
+      if (refusedAt && Date.now() - refusedAt < 24 * 60 * 60 * 1000) {
+        throw WifiError('@' + to + ' a refusé ta demande récemment. '
+          + 'Attends demain pour réessayer.');
+      }
+      var day = new Date().toISOString().slice(0, 10);
+      var sentToday = storage.get('pm_friend_day') === day
+        ? parseInt(storage.get('pm_friend_count') || '0', 10) : 0;
+      if (sentToday >= 10) {
+        throw WifiError('Maximum 10 demandes d\'ami par jour, pour '
+          + 'éviter le spam. Réessaie demain.');
+      }
+      await sendFriendEnvelope(to, 'friend_request');
+      var real = resolveLocalAlias(to);
+      friendSection(state, 'outgoing')[real] = {
+        date: Date.now(), name: contactProfile(real).name
+      };
+      saveFriendsState(state);
+      storage.set('pm_friend_day', day);
+      storage.set('pm_friend_count', String(sentToday + 1));
+    }
+    async function respondFriendRequest(pseudo, accept) {
+      await sendFriendEnvelope(pseudo,
+        accept ? 'friend_accept' : 'friend_refuse');
+      var state = friendsState();
+      var incoming = friendSection(state, 'incoming')[pseudo] || {};
+      delete friendSection(state, 'incoming')[pseudo];
+      if (accept) {
+        friendSection(state, 'friends')[pseudo] = {
+          date: Date.now(), name: incoming.name || ''
+        };
+        delete friendSection(state, 'outgoing')[pseudo];
+      } else {
+        friendSection(state, 'refused')[pseudo] = Date.now();
+      }
+      saveFriendsState(state);
+    }
+    async function fetchFriendRequests() {
+      var me = myPseudo();
+      if (!me) return false;
+      var changed = false;
+      var boxes = [me].concat(myOldPseudos());
+      for (var b = 0; b < boxes.length; b++) {
+        var boxPseudo = boxes[b];
+        try {
+          var box = await getJson('friends/' + boxPseudo);
+          var reqs = (box && box.reqs) || [];
+          if (!reqs.length) continue;
+          var kept = [];
+          var state = friendsState();
+          var now = Date.now();
+          for (var i = 0; i < reqs.length; i++) {
+            var e = reqs[i];
+            if (!e) continue;
+            var id = e.id || '';
+            var from = normalizePseudo(e.from || '');
+            var to = normalizePseudo(e.to || '');
+            var date = e.date || 0;
+            if (!id || !from || from === me
+                || (to !== me && to !== boxPseudo)
+                || date < now - 30 * 24 * 60 * 60 * 1000
+                || date > now + 24 * 60 * 60 * 1000) {
+              continue;
+            }
+            var plain;
+            try {
+              var sender = await resolveDestination(from);
+              if (!sender.entry) { kept.push(e); continue; }
+              var senderPub = sender.entry.pub || '';
+              if (!senderPub) continue;
+              var text = await open(
+                { wk: e.wk, iv: e.iv, ct: e.ct, mac: e.mac, sig: e.sig },
+                identity().priv, senderPub,
+                aad(from, to, 'friend-' + id, date));
+              plain = JSON.parse(text);
+            } catch (invalid) {
+              continue;
+            }
+            if (plain.from !== from || plain.to !== to) continue;
+            var name = cleanDisplayName(plain.name);
+            if (plain.type === 'friend_request') {
+              var refusedAt = friendSection(state, 'refused')[from] || 0;
+              var silenced = refusedAt
+                && now - refusedAt < 30 * 24 * 60 * 60 * 1000;
+              if (!silenced
+                  && !friendSection(state, 'friends')[from]
+                  && !friendSection(state, 'incoming')[from]) {
+                friendSection(state, 'incoming')[from] = {
+                  id: id, date: date, name: name
+                };
+                changed = true;
+              }
+            } else if (plain.type === 'friend_accept') {
+              if (!friendSection(state, 'friends')[from]) {
+                friendSection(state, 'friends')[from] = {
+                  date: date, name: name
+                };
+                changed = true;
+              }
+              if (friendSection(state, 'outgoing')[from]) {
+                delete friendSection(state, 'outgoing')[from];
+                changed = true;
+              }
+              delete friendSection(state, 'incoming')[from];
+            } else if (plain.type === 'friend_refuse') {
+              if (friendSection(state, 'outgoing')[from]) {
+                delete friendSection(state, 'outgoing')[from];
+                friendSection(state, 'refusedBy')[from] = now;
+                changed = true;
+              }
+            }
+          }
+          saveFriendsState(state);
+          if (kept.length !== reqs.length) {
+            try {
+              await putJson('friends/' + boxPseudo,
+                { v: 1, reqs: kept });
+            } catch (ignored) {}
+          }
+        } catch (ignored) {}
       }
       return changed;
     }
@@ -1412,6 +1836,8 @@
       checkAcks: checkAcks,
       sendSeen: sendSeen,
       drainReceiptUpdates: drainReceiptUpdates,
+      drainKeyChangedPrompts: drainKeyChangedPrompts,
+      cleanupUnreadablePlaceholders: cleanupUnreadablePlaceholders,
       refreshDirectoryIfNeeded: refreshDirectoryIfNeeded,
       loadConvs: loadConvs,
       touchConv: touchConv,
@@ -1424,7 +1850,17 @@
       sendMessage: sendMessage,
       sendMedia: sendMedia,
       fetchMedia: fetchMedia,
-      receiveMessages: receiveMessages
+      receiveMessages: receiveMessages,
+      friends: friends,
+      incomingFriendRequests: incomingFriendRequests,
+      outgoingFriendRequests: outgoingFriendRequests,
+      pendingFriendCount: pendingFriendCount,
+      friendStateFor: friendStateFor,
+      searchProfiles: searchProfiles,
+      sendFriendRequest: sendFriendRequest,
+      respondFriendRequest: respondFriendRequest,
+      fetchFriendRequests: fetchFriendRequests,
+      publishSearchIndex: publishSearchIndex
     };
   }
 

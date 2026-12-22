@@ -91,12 +91,45 @@
 
   <!-- Liste des discussions -->
   <section id="viewList" class="view hidden">
+    <nav class="tabs" aria-label="Discussions et amis">
+      <button class="tab active" type="button">Discussions</button>
+      <button id="friendsTabBtn" class="tab" type="button">Amis</button>
+    </nav>
     <div id="emptyList" class="empty hidden">
       <p>Aucune discussion pour le moment.</p>
       <p>Touche <strong>Nouveau</strong> et rentre le pseudo @ de la personne.</p>
     </div>
     <ul id="convList"></ul>
     <button id="newBtn" class="fab">&#9998;&nbsp; Nouveau</button>
+  </section>
+
+  <!-- Amis : recherche, demandes, liste -->
+  <section id="viewFriends" class="view hidden">
+    <nav class="tabs" aria-label="Discussions et amis">
+      <button id="discussionsTabBtn" class="tab" type="button">Discussions</button>
+      <button id="friendsTabActive" class="tab active" type="button">Amis</button>
+    </nav>
+    <div class="card">
+      <h2>Rechercher un profil</h2>
+      <label>@pseudo ou nom
+        <input id="friendSearch" type="text" placeholder="@pseudo ou prénom"
+          autocapitalize="none" autocorrect="off" autocomplete="off">
+      </label>
+      <button id="friendSearchBtn" class="primary" type="button">Chercher</button>
+      <div id="friendResults"></div>
+    </div>
+    <div class="card">
+      <h2 id="friendRequestsTitle">Demandes reçues</h2>
+      <div id="friendRequests"></div>
+    </div>
+    <div class="card">
+      <h2>Mes amis</h2>
+      <div id="friendList"></div>
+    </div>
+    <div class="card hidden" id="friendOutgoingCard">
+      <h2>Demandes envoyées</h2>
+      <div id="friendOutgoing"></div>
+    </div>
   </section>
 
   <!-- Nouvelle discussion : @ de la personne -->
