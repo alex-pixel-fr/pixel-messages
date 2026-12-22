@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pixel Messages</title>
+<meta name="description" content="Messagerie Wi-Fi/4G par pseudo @, compatible Pixel Messages Android.">
+<meta name="theme-color" content="#0b57d0">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Messages">
+<link rel="icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="topbar">
+  <button id="backBtn" class="icon-btn hidden" aria-label="Retour">&#8592;</button>
+  <div id="titleWrap">
+    <div id="title">Pixel Messages</div>
+    <div id="subtitle"></div>
+  </div>
+  <button id="infoBtn" class="icon-btn" aria-label="Informations">i</button>
+</header>
+
+<div id="installHint" class="hidden">
+  Pour installer l'appli : touche <strong>Partager</strong> en bas de Safari,
+  puis <strong>Sur l'écran d'accueil</strong>.
+  <button id="installHintClose" aria-label="Fermer">&#10005;</button>
+</div>
+
+<main>
+  <!-- Première fois : création / reconnexion -->
+  <section id="viewOnboarding" class="view hidden">
+    <div class="hero">
+      <img src="icon-192.png" alt="" width="84" height="84">
+      <h1>Messagerie Wi-Fi / 4G</h1>
+      <p>Discute par pseudo <strong>@…</strong> avec les personnes qui ont
+      Pixel Messages, sur Android ou iPhone. Pas de numéro de téléphone,
+      messages chiffrés de bout en bout.</p>
+    </div>
+    <div id="createBox" class="card">
+      <h2>Crée ton pseudo</h2>
+      <label>Ton pseudo
+        <input id="createPseudo" type="text" placeholder="@ton.pseudo"
+          autocapitalize="none" autocorrect="off" autocomplete="off">
+      </label>
+      <label>Code secret (6 chiffres ou plus, c'est mieux)
+        <input id="createCode" type="password" inputmode="numeric"
+          placeholder="••••••" autocomplete="new-password">
+      </label>
+      <label>Répète le code secret
+        <input id="createCode2" type="password" inputmode="numeric"
+          placeholder="••••••" autocomplete="new-password">
+      </label>
+      <p class="hint">Le code secret sert à te reconnecter avec ton pseudo
+      sur un autre téléphone. Ne le donne à personne.</p>
+      <button id="createBtn" class="primary">Créer mon pseudo</button>
+      <button id="showLoginBtn" class="link">J'ai déjà un pseudo</button>
+    </div>
+    <div id="loginBox" class="card hidden">
+      <h2>Se reconnecter</h2>
+      <label>Ton pseudo
+        <input id="loginPseudo" type="text" placeholder="@ton.pseudo"
+          autocapitalize="none" autocorrect="off" autocomplete="off">
+      </label>
+      <label>Code secret
+        <input id="loginCode" type="password" inputmode="numeric"
+          placeholder="••••••" autocomplete="current-password">
+      </label>
+      <p class="hint">Attention : te reconnecter ici remplace la clé de ton
+      pseudo. Les messages non lus envoyés à ton ancien téléphone
+      deviendront illisibles, et l'historique reste sur l'ancien téléphone.</p>
+      <button id="loginBtn" class="primary">Se connecter</button>
+      <button id="showCreateBtn" class="link">Créer un nouveau pseudo</button>
+    </div>
+  </section>
+
+  <!-- Liste des discussions -->
+  <section id="viewList" class="view hidden">
+    <div id="emptyList" class="empty hidden">
+      <p>Aucune discussion pour le moment.</p>
+      <p>Touche <strong>Nouveau</strong> et rentre le pseudo @ de la personne.</p>
+    </div>
+    <ul id="convList"></ul>
+    <button id="newBtn" class="fab">&#9998;&nbsp; Nouveau</button>
+  </section>
+
+  <!-- Nouvelle discussion : @ de la personne -->
+  <section id="viewNew" class="view hidden">
+    <div class="card">
+      <h2>Nouvelle discussion Wi-Fi</h2>
+      <label>Pseudo de la personne à contacter
+        <input id="contactPseudo" type="text" placeholder="@pseudo"
+          autocapitalize="none" autocorrect="off" autocomplete="off">
+      </label>
+      <p class="hint">La personne doit avoir Pixel Messages (Android ou
+      iPhone) et son propre pseudo.</p>
+      <button id="startChatBtn" class="primary">Discuter</button>
+    </div>
+  </section>
+
+  <!-- Discussion -->
+  <section id="viewChat" class="view hidden">
+    <div id="messages"></div>
+    <div id="composer">
+      <textarea id="composerText" rows="1" maxlength="1000"
+        placeholder="Message Wi-Fi…"></textarea>
+      <button id="sendBtn" aria-label="Envoyer">&#10148;</button>
+    </div>
+  </section>
+
+  <!-- Informations / limites -->
+  <section id="viewInfo" class="view hidden">
+    <div class="card">
+      <h2>À savoir</h2>
+      <ul class="limits">
+        <li>Texte uniquement pour le moment, pas de photos.</li>
+        <li>Pas de notification quand l'appli est fermée : les messages
+        arrivent quand tu ouvres l'appli ou la discussion.</li>
+        <li>Un message non lu peut disparaître du serveur après environ
+        1 semaine. L'historique reste sur ton téléphone.</li>
+        <li>12 messages non lus maximum par personne : si ta boîte est
+        pleine, l'autre devra attendre que tu ouvres l'appli.</li>
+        <li>Messages chiffrés de bout en bout, mais pas faits pour les
+        secrets très sensibles.</li>
+        <li>Ton pseudo et tes discussions sont gardés sur cet iPhone.
+        Si tu effaces les données de Safari, tu devras te reconnecter
+        avec ton pseudo et ton code secret.</li>
+      </ul>
+      <p id="myPseudoInfo" class="hint"></p>
+    </div>
+  </section>
+</main>
+
+<div id="toast" class="hidden" role="alert"></div>
+<div id="busy" class="hidden"><div class="spinner"></div></div>
+
+<script src="crypto.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
