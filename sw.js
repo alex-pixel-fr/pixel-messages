@@ -3,11 +3,12 @@
 // app.js quand un message arrive appli ouverte / récemment en
 // arrière-plan). Les messages passent toujours par le réseau,
 // jamais en cache.
-var CACHE = 'pixel-messages-v9';
+var CACHE = 'pixel-messages-v10';
 var SHELL = [
   '.', 'index.html', 'style.css', 'app.js', 'crypto.js',
   'manifest.webmanifest', 'icon-192.png', 'icon-512.png',
-  'apple-touch-icon.png'
+  'apple-touch-icon.png',
+  'amr/decode-amr.js', 'amr/src/amr.wasm.js'
 ];
 self.addEventListener('install', function (e) {
   e.waitUntil(caches.open(CACHE).then(function (c) { return c.addAll(SHELL); })

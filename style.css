@@ -63,6 +63,11 @@ input[type="text"], input[type="password"] {
   background: #fff; color: #1f1f1f; outline: none;
 }
 input:focus { border-color: #0b57d0; }
+.check-label { display: flex; align-items: center; gap: 10px;
+  font-size: 15px; color: #1f1f1f; cursor: pointer; }
+.check-label input[type="checkbox"] { width: 22px; height: 22px;
+  flex: none; accent-color: #0b57d0; }
+.voice-note a { color: inherit; font-weight: 600; }
 .hint { font-size: 13px; color: #5f6368; line-height: 1.45; }
 button.primary {
   display: block; width: 100%; padding: 14px; border: none;

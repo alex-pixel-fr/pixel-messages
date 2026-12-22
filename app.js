@@ -63,8 +63,11 @@
   function contactName(pseudo) {
     return client.contactProfile(pseudo).name;
   }
+  function displayId(pseudo) {
+    return PM.displayId ? PM.displayId(pseudo) : ('@' + pseudo);
+  }
   function titleFor(pseudo) {
-    return contactName(pseudo) || ('@' + pseudo);
+    return contactName(pseudo) || displayId(pseudo);
   }
   // Avatar rond : photo si le contact en a une, sinon lettre.
   function avatarHtml(pseudo, extraClass) {
@@ -87,10 +90,16 @@
   function renderChatHeader() {
     if (!openPseudo) return;
     var profile = client.contactProfile(openPseudo);
-    $('title').textContent = profile.name || ('@' + openPseudo);
+    $('title').textContent = profile.name || displayId(openPseudo);
     var alias = client.localAlias(openPseudo);
     var pseudoLabel = alias !== openPseudo
-      ? '@' + openPseudo + ' → @' + alias : '@' + openPseudo;
+      ? displayId(openPseudo) + ' → ' + displayId(alias)
+      : displayId(openPseudo);
+    var shownPhone = client.shownPhoneFor
+      ? client.shownPhoneFor(openPseudo) : '';
+    if (shownPhone && !PM.isPhoneId(openPseudo)) {
+      pseudoLabel += ' · ' + PM.formatPhone(shownPhone);
+    }
     $('subtitle').textContent = profile.name
       ? pseudoLabel + ' · Messagerie Wi-Fi / 4G'
       : (alias !== openPseudo
@@ -103,14 +112,50 @@
     var profile = client.myProfile();
     var pseudo = client.myPseudo() || '';
     fillAvatarEl($('myAvatar'), profile.name, pseudo, profile.avatar);
-    $('myProfileName').textContent = profile.name || ('@' + pseudo);
-    $('myProfilePseudo').textContent = pseudo ? '@' + pseudo : '';
+    $('myProfileName').textContent = profile.name
+      || (pseudo ? displayId(pseudo) : '');
+    $('myProfilePseudo').textContent = pseudo ? displayId(pseudo) : '';
+    renderPhoneSettings();
     $('profileName').value = profile.name;
     $('removeAvatarBtn').classList.toggle('hidden', !profile.avatar);
     $('avatarBtn').textContent = profile.avatar
       ? 'Changer la photo de profil' : 'Choisir une photo de profil';
   }
 
+  function renderPhoneSettings() {
+    var status = $('phoneStatus');
+    if (!status) return;
+    var me = client.myPseudo() || '';
+    var phone = client.myPhone ? client.myPhone() : '';
+    var shown = client.myPhoneShown ? client.myPhoneShown() : false;
+    var isPhoneAccount = PM.isPhoneId(me);
+    if (!me) {
+      status.textContent = 'Crée d\'abord ton compte, puis reviens ici.';
+    } else if (isPhoneAccount) {
+      status.textContent = 'Ton identifiant est ton numéro '
+        + PM.formatPhone(me) + '. '
+        + (shown ? 'Il est affiché sur ton profil.'
+          : 'Il n\'est pas affiché sur ton profil.');
+    } else if (phone) {
+      status.textContent = 'Numéro lié à ' + displayId(me) + ' : '
+        + PM.formatPhone(phone) + '. '
+        + (shown ? 'Il est affiché sur ton profil.'
+          : 'Il n\'est pas affiché sur ton profil.');
+    } else {
+      status.textContent = 'Aucun numéro lié à ' + displayId(me)
+        + ' pour le moment.';
+    }
+    if (document.activeElement !== $('phoneInput')) {
+      $('phoneInput').value = phone ? PM.formatPhone(phone) : '';
+    }
+    $('phoneShow').checked = shown;
+    $('linkPhoneBtn').textContent = isPhoneAccount
+      ? 'Enregistrer l\'affichage du numéro'
+      : (phone ? 'Mettre à jour mon numéro' : 'Lier mon numéro');
+    $('unlinkPhoneBtn').classList.toggle('hidden',
+      !phone || isPhoneAccount || !me);
+    $('phoneCard').classList.toggle('hidden', !me);
+  }
   function show(view) {
     currentView = view;
     ['Onboarding', 'List', 'Friends', 'New', 'Chat', 'Info'].forEach(function (v) {
@@ -122,7 +167,7 @@
     $('settingsBtn').classList.toggle('hidden', view !== 'list' && view !== 'friends');
     if (view === 'info') {
       var hasId = client.hasIdentity();
-      ['changePseudoCard', 'changeCodeCard', 'logoutCard']
+      ['changePseudoCard', 'changeCodeCard', 'logoutCard', 'phoneCard']
         .forEach(function (id) {
           $(id).classList.toggle('hidden', !hasId);
         });
@@ -134,7 +179,7 @@
     } else if (view === 'friends') {
       $('title').textContent = 'Amis';
       $('subtitle').textContent = client.myPseudo()
-        ? 'Ton pseudo : @' + client.myPseudo() : '';
+        ? 'Ton compte : ' + displayId(client.myPseudo()) : '';
     } else if (view === 'new') {
       $('title').textContent = 'Nouvelle discussion';
       $('subtitle').textContent = '';
@@ -144,7 +189,7 @@
     } else {
       $('title').textContent = 'Pixel Messages';
       $('subtitle').textContent = client.myPseudo()
-        ? 'Ton pseudo : @' + client.myPseudo() : '';
+        ? 'Ton compte : ' + displayId(client.myPseudo()) : '';
     }
     window.scrollTo(0, 0);
   }
@@ -170,7 +215,8 @@
       var name = contactName(c.pseudo);
       var alias = client.localAlias(c.pseudo);
       var pseudoLabel = alias !== c.pseudo
-        ? '@' + c.pseudo + ' → @' + alias : '@' + c.pseudo;
+        ? displayId(c.pseudo) + ' → ' + displayId(alias)
+        : displayId(c.pseudo);
       return '<li data-pseudo="' + esc(c.pseudo) + '">'
         + avatarHtml(c.pseudo)
         + '<div class="conv-main"><div class="conv-name">'
@@ -229,7 +275,7 @@
   var friendQuery = '';
   var lastFriendsFetchAt = 0;
   function friendRowHtml(f, subtitle) {
-    var label = f.name || ('@' + f.pseudo);
+    var label = f.name || displayId(f.pseudo);
     var actions = '';
     if (f.state === 'incoming') {
       actions = '<button class="friend-btn" data-friend-action="accept"'
@@ -240,7 +286,10 @@
       actions = '<button class="friend-btn" data-friend-action="chat"'
         + ' data-pseudo="' + esc(f.pseudo) + '">Discuter</button>';
     } else if (f.state === 'outgoing') {
-      actions = '<span class="hint">En attente</span>';
+      actions = '<span class="hint">En attente</span>'
+        + '<button class="friend-btn secondary" '
+        + 'data-friend-action="cancel" data-pseudo="'
+        + esc(f.pseudo) + '">Annuler</button>';
     } else {
       actions = '<button class="friend-btn" data-friend-action="add"'
         + ' data-pseudo="' + esc(f.pseudo) + '">Ajouter</button>';
@@ -261,13 +310,16 @@
           try {
             if (action === 'add') {
               await client.sendFriendRequest(pseudo);
-              toast('Demande envoyée à @' + pseudo + '.');
+              toast('Demande envoyée à ' + displayId(pseudo) + '.');
             } else if (action === 'accept') {
               await client.respondFriendRequest(pseudo, true);
-              toast('@' + pseudo + ' est maintenant ton ami.');
+              toast(displayId(pseudo) + ' est maintenant ton ami.');
             } else if (action === 'refuse') {
               await client.respondFriendRequest(pseudo, false);
-              toast('Demande de @' + pseudo + ' refusée.');
+              toast('Demande de ' + displayId(pseudo) + ' refusée.');
+            } else if (action === 'cancel') {
+              await client.cancelFriendRequest(pseudo);
+              toast('Demande à ' + displayId(pseudo) + ' annulée.');
             }
             renderFriends();
           } catch (e) {
@@ -285,34 +337,35 @@
     $('friendsTabActive').textContent = label;
     if (currentView !== 'friends') return;
     $('friendResults').innerHTML = !friendQuery
-      ? '<p class="friend-empty">Tape un @pseudo ou un nom, '
-        + 'puis Chercher.</p>'
+      ? '<p class="friend-empty">Tape un @pseudo, un nom ou un '
+        + 'numéro de téléphone, puis Chercher.</p>'
       : (friendResults.length
         ? friendResults.map(function (f) {
             f.state = client.friendStateFor(f.pseudo);
-            return friendRowHtml(f, '@' + f.pseudo);
+            return friendRowHtml(f, displayId(f.pseudo) + (f.phone && !PM.isPhoneId(f.pseudo) ? ' · ' + PM.formatPhone(f.phone) : ''));
           }).join('')
         : '<p class="friend-empty">Aucun profil trouvé. Vérifie '
-          + 'le @pseudo ou le nom exact.</p>');
+          + 'le @pseudo, le nom ou le numéro exact.</p>');
     var incoming = client.incomingFriendRequests();
     $('friendRequestsTitle').textContent = 'Demandes reçues'
       + (incoming.length ? ' (' + incoming.length + ')' : '');
     $('friendRequests').innerHTML = incoming.length
       ? incoming.map(function (f) {
-          return friendRowHtml(f, '@' + f.pseudo + ' veut être ton ami');
+          return friendRowHtml(f, displayId(f.pseudo)
+            + ' veut être ton ami');
         }).join('')
       : '<p class="friend-empty">Aucune demande en attente.</p>';
     var myFriends = client.friends();
     $('friendList').innerHTML = myFriends.length
       ? myFriends.map(function (f) {
-          return friendRowHtml(f, '@' + f.pseudo);
+          return friendRowHtml(f, displayId(f.pseudo) + (f.phone && !PM.isPhoneId(f.pseudo) ? ' · ' + PM.formatPhone(f.phone) : ''));
         }).join('')
       : '<p class="friend-empty">Pas encore d\'amis. Recherche '
-        + 'un @pseudo ou un nom ci-dessus.</p>';
+        + 'un @pseudo, un nom ou un numéro ci-dessus.</p>';
     var outgoing = client.outgoingFriendRequests();
     $('friendOutgoingCard').classList.toggle('hidden', !outgoing.length);
     $('friendOutgoing').innerHTML = outgoing.map(function (f) {
-      return friendRowHtml(f, '@' + f.pseudo);
+      return friendRowHtml(f, displayId(f.pseudo) + (f.phone && !PM.isPhoneId(f.pseudo) ? ' · ' + PM.formatPhone(f.phone) : ''));
     }).join('');
     bindFriendActions($('viewFriends'));
   }
@@ -339,8 +392,17 @@
     try {
       var changed = await client.fetchFriendRequests();
       warnUnreadable();
-      if (changed) renderFriends();
+      var newFriends = client.drainNewFriendPrompts
+        ? client.drainNewFriendPrompts() : [];
+      newFriends.forEach(function (pseudo) {
+        showLocalNotification('Nouvelle demande d\'ami',
+          titleFor(pseudo) + ' veut être ton ami.', null);
+        toast('Nouvelle demande d\'ami de ' + titleFor(pseudo)
+          + ' : va dans Amis pour accepter ou refuser.', 6000);
+      });
+      if (changed || newFriends.length) renderFriends();
       else if (currentView === 'list') renderFriends();
+      updateBadge();
     } catch (e) { warnIdentityStale(e); }
   }
 
@@ -406,10 +468,7 @@
       + (m.pending ? ' pending' : '') + '" data-voice-id="' + esc(m.id) + '">'
       + '<div class="voice-row">'
       + '<button type="button" class="voice-play" '
-      + (isAmr ? 'disabled ' : '')
-      + 'aria-label="' + (isAmr
-        ? 'Message vocal illisible sur iPhone'
-        : 'Lire le message vocal') + '">' + PLAY_SVG + '</button>'
+      + 'aria-label="Lire le message vocal">' + PLAY_SVG + '</button>'
       + '<div class="voice-main">'
       + '<div class="voice-wave" role="slider" aria-label="Position du message vocal">'
       + bars + '<span class="voice-cursor hidden"></span></div>'
@@ -421,8 +480,9 @@
       + voiceAvatarHtml(m)
       + '</div>'
       + (isAmr
-        ? '<div class="voice-note">Format AMR (Android) : Safari '
-          + 'iPhone ne sait pas le lire.</div>' : '')
+        ? '<div class="voice-note">Vocal AMR (ancien Android) : '
+          + 'touche Lire, il sera converti sur cet iPhone.</div>'
+        : '')
       + progress
       + '</div>';
   }
@@ -453,6 +513,82 @@
       ui.cursor.classList.add('hidden');
     }
   }
+  // Anciens vocaux AMR (Android) : Safari ne les lit pas, on les
+  // décode sur l'iPhone avec le décodeur vendoré amr/ (import
+  // dynamique seulement à la première lecture d'un vocal AMR),
+  // conversion PCM -> WAV blob -> lecteur audio normal. Les
+  // nouveaux vocaux Android AAC/MP4 se lisent directement.
+  function pcmToWavBlob(samples, sampleRate) {
+    var buffer = new ArrayBuffer(44 + samples.length * 2);
+    var view = new DataView(buffer);
+    function writeStr(off, str) {
+      for (var i = 0; i < str.length; i++) {
+        view.setUint8(off + i, str.charCodeAt(i));
+      }
+    }
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate * 2, true);
+    view.setUint16(32, 2, true);
+    view.setUint16(34, 16, true);
+    writeStr(36, 'data');
+    view.setUint32(40, samples.length * 2, true);
+    for (var j = 0; j < samples.length; j++) {
+      var v = Math.max(-1, Math.min(1, samples[j]));
+      view.setInt16(44 + j * 2, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+    }
+    return new Blob([buffer], { type: 'audio/wav' });
+  }
+  function ensureAmrDecoded(player, m) {
+    if (player.amrUrl) return Promise.resolve(player.amrUrl);
+    if (player.amrPromise) return player.amrPromise;
+    player.amrPromise = import('./amr/decode-amr.js')
+      .then(function (mod) {
+        var decode = mod.default || mod.decode;
+        if (!decode) throw new Error('décodeur AMR absent');
+        return decode(PM.dataUrlBytes(m.media));
+      })
+      .then(function (result) {
+        var samples = result && result.channelData
+          && result.channelData[0];
+        if (!samples || !samples.length || !result.sampleRate) {
+          throw new Error('vocal AMR illisible');
+        }
+        var blob = pcmToWavBlob(samples, result.sampleRate);
+        player.amrUrl = URL.createObjectURL(blob);
+        player.audio.src = player.amrUrl;
+        if (result.sampleRate) {
+          player.dur = samples.length / result.sampleRate;
+        }
+        return player.amrUrl;
+      })
+      .catch(function (e) {
+        player.amrPromise = null;
+        throw e;
+      });
+    return player.amrPromise;
+  }
+  function showAmrFailure(player, m) {
+    toast('Ce vocal AMR n\'a pas pu être converti sur cet iPhone. '
+      + 'Tu peux le télécharger pour l\'écouter ailleurs.', 8000);
+    if (player.ui && player.ui.root) {
+      var note = player.ui.root.querySelector('.voice-note');
+      if (!note) {
+        note = document.createElement('div');
+        note.className = 'voice-note';
+        player.ui.root.appendChild(note);
+      }
+      note.innerHTML = 'Conversion impossible sur cet iPhone. '
+        + '<a download="vocal.amr" href="' + esc(m.media)
+        + '">Télécharger le vocal</a>';
+    }
+  }
   function getVoicePlayer(m) {
     var player = voicePlayers[m.id];
     if (player) {
@@ -461,9 +597,13 @@
     }
     var audio = document.createElement('audio');
     audio.preload = 'metadata';
-    audio.src = m.media;
+    var isAmr = m.media.indexOf('data:audio/amr') === 0;
+    if (!isAmr) audio.src = m.media;
     audio.className = 'voice-audio-hidden';
-    player = { audio: audio, ui: null, dur: m.dur || 0, started: false };
+    player = {
+      audio: audio, ui: null, dur: m.dur || 0, started: false,
+      isAmr: isAmr, amrUrl: null, amrPromise: null
+    };
     voicePlayers[m.id] = player;
     ['play', 'pause', 'timeupdate', 'ended', 'loadedmetadata',
       'durationchange', 'seeked'].forEach(function (eventName) {
@@ -493,8 +633,7 @@
       document.querySelectorAll('.bubble.voice[data-voice-id]'),
       function (root) {
         var m = byId[root.getAttribute('data-voice-id')];
-        if (!m || !m.media
-            || m.media.indexOf('data:audio/amr') === 0) return;
+        if (!m || !m.media) return;
         var player = getVoicePlayer(m);
         root.appendChild(player.audio); // déplace, ne recrée pas
         player.ui = {
@@ -506,23 +645,42 @@
           cursor: root.querySelector('.voice-cursor'),
           durEl: root.querySelector('.voice-dur')
         };
-        player.ui.playBtn.addEventListener('click', function () {
+        player.ui.playBtn.addEventListener('click', async function () {
           var audio = player.audio;
           if (!audio.paused && !audio.ended) {
             audio.pause();
             return;
           }
+          if (player.isAmr && !player.amrUrl) {
+            player.ui.playBtn.disabled = true;
+            try {
+              await ensureAmrDecoded(player, m);
+            } catch (e) {
+              player.ui.playBtn.disabled = false;
+              showAmrFailure(player, m);
+              syncVoiceUi(player);
+              return;
+            }
+            player.ui.playBtn.disabled = false;
+          }
           if (audio.ended) audio.currentTime = 0;
           var promise = audio.play();
           if (promise && promise.catch) {
             promise.catch(function () {
-              toast('Ce message vocal ne peut pas être lu sur cet iPhone.');
+              if (player.isAmr) showAmrFailure(player, m);
+              else {
+                toast('Ce message vocal ne peut pas être lu sur cet iPhone.');
+              }
               syncVoiceUi(player);
             });
           }
         });
-        player.ui.wave.addEventListener('click', function (ev) {
+        player.ui.wave.addEventListener('click', async function (ev) {
           var audio = player.audio;
+          if (player.isAmr && !player.amrUrl) {
+            try { await ensureAmrDecoded(player, m); }
+            catch (e) { showAmrFailure(player, m); return; }
+          }
           var total = (isFinite(audio.duration) && audio.duration > 0)
             ? audio.duration : player.dur;
           if (!total) return;
@@ -542,6 +700,10 @@
       var player = voicePlayers[id];
       if (!player.audio.paused) player.audio.pause();
       if (clear) {
+        if (player.amrUrl) {
+          try { URL.revokeObjectURL(player.amrUrl); } catch (e) {}
+          player.amrUrl = null;
+        }
         player.audio.removeAttribute('src');
         if (player.audio.parentNode) {
           player.audio.parentNode.removeChild(player.audio);
@@ -799,7 +961,10 @@
       if (viewing) return; // déjà sous les yeux
       var conv = convs[pseudo] || {};
       var prevUnread = (before[pseudo] && before[pseudo].unread) || 0;
-      var delta = Math.max(1, (conv.unread || 0) - prevUnread);
+      var delta = (conv.unread || 0) - prevUnread;
+      // Copie de synchro de mes autres appareils / accusé :
+      // aucun nouveau non-lu, pas de notification.
+      if (delta <= 0) return;
       var preview = conv.lastBody || 'Nouveau message Wi-Fi';
       if (preview.length > 120) preview = preview.slice(0, 117) + '…';
       var title = titleFor(pseudo)
@@ -842,7 +1007,7 @@
     list.forEach(function (pseudo) {
       if (unreadableWarned[pseudo]) return;
       unreadableWarned[pseudo] = true;
-      toast('Un message de @' + pseudo + ' est illisible et '
+      toast('Un message de ' + displayId(pseudo) + ' est illisible et '
         + 'gardé en attente (il s\'est sûrement reconnecté sur '
         + 'un autre appareil). Demande-lui de se reconnecter '
         + 'sur son téléphone puis de renvoyer.');
@@ -869,6 +1034,7 @@
       }
       notifyNewMessages(changed, before, isFirstReceive);
       warnUnreadable();
+      renderFriends();
       fetchFriendsThrottled();
       var keyPrompts = client.drainKeyChangedPrompts
         ? client.drainKeyChangedPrompts() : [];
@@ -1065,31 +1231,34 @@
 
   // ---------- Actions ----------
   async function doCreate() {
-    var pseudo = PM.normalizePseudo($('createPseudo').value);
+    var identifier = PM.normalizeIdentifier($('createPseudo').value);
     var code = $('createCode').value;
     var code2 = $('createCode2').value;
-    var err = PM.validatePseudo(pseudo) || PM.validateCode(code);
+    var err = PM.validateIdentifier(identifier) || PM.validateCode(code);
     if (err) return toast(err);
     if (code !== code2) return toast('Les deux codes secrets ne sont pas identiques.');
     busy(true);
     try {
-      await client.register(pseudo, code, $('createName').value);
-      toast('Pseudo @' + pseudo + ' créé. Bienvenue !');
-      show('new'); // demande immédiate du @ à contacter, comme Android
+      await client.register(identifier, code, $('createName').value,
+        { showPhone: $('createShowPhone').checked });
+      toast('Compte ' + displayId(identifier) + ' créé. Bienvenue !');
+      show('new');
       startPolling();
     } catch (e) { toast(e.message); }
     busy(false);
   }
 
   async function doLogin() {
-    var pseudo = PM.normalizePseudo($('loginPseudo').value);
+    var identifier = PM.normalizeIdentifier($('loginPseudo').value);
     var code = $('loginCode').value;
-    var err = PM.validatePseudo(pseudo) || PM.validateCode(code);
+    var err = PM.validateIdentifier(identifier) || PM.validateCode(code);
     if (err) return toast(err);
     busy(true);
     try {
-      await client.login(pseudo, code);
-      toast('Connecté comme @' + pseudo + '.');
+      var canonical = await client.login(identifier, code)
+        || client.myPseudo() || identifier;
+      toast('Connecté comme ' + displayId(canonical)
+        + '. Tes autres appareils restent connectés.');
       show('list');
       renderList();
       receive(true);
@@ -1097,8 +1266,46 @@
     } catch (e) { toast(e.message); }
     busy(false);
   }
-
-  // ---------- Mon profil : nom + photo ----------
+  async function doLinkPhone() {
+    if (!client.hasIdentity()) {
+      return toast('Crée d\'abord ton compte, puis reviens ici.');
+    }
+    var raw = $('phoneInput').value;
+    if (!PM.normalizePhone(raw)) {
+      return toast('Numéro invalide. Exemple : 06 12 34 56 78 '
+        + 'ou +33 6 12 34 56 78.');
+    }
+    busy(true);
+    try {
+      var phone = await client.linkPhone(raw, $('phoneShow').checked);
+      renderPhoneSettings();
+      toast('Numéro ' + PM.formatPhone(phone) + ' lié à ton compte'
+        + ($('phoneShow').checked
+          ? ' et affiché sur ton profil.'
+          : ', sans affichage sur ton profil.')
+        + ' Toute personne qui connaît ce numéro peut te trouver '
+        + 'et t\'écrire.', 9000);
+    } catch (e) { toast(e.message); }
+    busy(false);
+  }
+  async function doUnlinkPhone() {
+    if (!client.hasIdentity()) return;
+    if (!confirm('Retirer ton numéro de ton compte ?\n\n'
+        + 'On ne pourra plus te trouver ni t\'écrire avec ce '
+        + 'numéro. Ton pseudo et tes discussions ne changent pas.')) {
+      return;
+    }
+    busy(true);
+    try {
+      await client.unlinkPhone();
+      $('phoneInput').value = '';
+      $('phoneShow').checked = false;
+      renderPhoneSettings();
+      toast('Numéro retiré. On ne peut plus te trouver avec ce numéro.');
+    } catch (e) { toast(e.message); }
+    busy(false);
+  }
+    // ---------- Mon profil : nom + photo ----------
   async function doSaveName() {
     if (!client.hasIdentity()) {
       return toast('Crée d\'abord ton pseudo, puis reviens ici.');
@@ -1194,7 +1401,8 @@
       $('newPseudo').value = '';
       $('changePseudoCode').value = '';
       renderMyProfile();
-      $('myPseudoInfo').textContent = 'Ton pseudo : @' + client.myPseudo();
+      $('myPseudoInfo').textContent = 'Ton compte : '
+        + displayId(client.myPseudo());
       toast('Pseudo changé : @' + oldPseudo + ' → @' + pseudo
         + '. Préviens tes contacts de ton nouveau pseudo.', 9000);
     } catch (e) { toast(e.message); }
@@ -1223,11 +1431,13 @@
   }
   function doLogout() {
     if (!client.hasIdentity()) return;
-    if (!confirm('Se déconnecter de @' + client.myPseudo() + ' ?\n\n'
-        + 'Tu pourras te reconnecter avec ton pseudo et ton code secret. '
-        + 'L\'historique reste sur cet iPhone. '
-        + 'Les messages non lus chiffrés pour ta clé actuelle deviendront '
-        + 'illisibles après la reconnexion.')) {
+    if (!confirm('Se déconnecter de '
+        + displayId(client.myPseudo()) + ' sur cet iPhone ?\n\n'
+        + 'Seul cet iPhone sera retiré de ton compte : tes autres '
+        + 'appareils resteront connectés. L\'historique reste sur '
+        + 'cet iPhone. Tu pourras te reconnecter ici avec ton '
+        + 'pseudo ou ton numéro et ton code secret ; cet iPhone '
+        + 'sera alors réajouté.')) {
       return;
     }
     stopPolling();
@@ -1236,7 +1446,8 @@
     openPseudo = null;
     client.logout();
     ['newPseudo', 'changePseudoCode', 'oldCode', 'newCode', 'newCode2',
-      'profileName', 'loginCode', 'createCode', 'createCode2']
+      'profileName', 'loginCode', 'createCode', 'createCode2',
+      'phoneInput']
       .forEach(function (id) { $(id).value = ''; });
     $('loginPseudo').value = '';
     $('createBox').classList.remove('hidden');
@@ -1250,38 +1461,40 @@
       }
     } catch (e) {}
     show('onboarding');
-    toast('Déconnecté. Reconnecte-toi avec ton pseudo et ton code secret quand tu veux.');
+    toast('Déconnecté sur cet iPhone. Tes autres appareils restent '
+      + 'connectés. Reconnecte-toi ici avec ton pseudo ou ton '
+      + 'numéro et ton code secret quand tu veux.');
   }
 
   async function doStartChat() {
-    var pseudo = PM.normalizePseudo($('contactPseudo').value);
-    var err = PM.validatePseudo(pseudo);
+    var identifier = PM.normalizeIdentifier($('contactPseudo').value);
+    var err = PM.validateIdentifier(identifier);
     if (err) return toast(err);
-    if (pseudo === client.myPseudo()) {
-      return toast('C\'est ton propre pseudo. Rentre celui de l\'autre personne.');
+    if (identifier === client.myPseudo()
+        || (client.myPhone && identifier === client.myPhone())) {
+      return toast('C\'est ton propre compte. Rentre celui de l\'autre personne.');
     }
     busy(true);
     try {
-      var pub = await client.lookupPublicKey(pseudo, false);
+      var pub = await client.lookupPublicKey(identifier, false);
       if (pub == null) {
-        toast('Le pseudo @' + pseudo + ' n\'existe pas encore. Demande-lui d\'ouvrir Pixel Messages et de créer son pseudo.');
+        toast(displayId(identifier) + ' n\'existe pas encore. Demande-lui d\'ouvrir Pixel Messages et de créer son compte.');
         busy(false);
         return;
       }
-      // Ancien @ d'un contact ayant changé de pseudo : ouvrir le
-      // fil existant s'il y en a un, sinon le nouveau pseudo.
-      var resolved = client.localAlias(pseudo);
+      var resolved = (await client.canonicalPseudo(identifier))
+        || client.localAlias(identifier) || identifier;
       var hasThread = client.loadConvs().some(function (c) {
-        return c.pseudo === pseudo;
-      }) || client.loadThread(pseudo).length > 0;
-      var target = hasThread ? pseudo : resolved;
-      if (resolved !== pseudo) {
-        toast('@' + pseudo + ' a changé de pseudo : c\'est maintenant @'
-          + resolved + '.');
+        return c.pseudo === identifier;
+      }) || client.loadThread(identifier).length > 0;
+      var target = hasThread ? identifier : resolved;
+      if (resolved !== identifier) {
+        toast(displayId(identifier) + ' correspond à '
+          + displayId(resolved) + '.');
       }
       if (target === client.myPseudo()) {
         busy(false);
-        return toast('C\'est ton propre pseudo. Rentre celui de l\'autre personne.');
+        return toast('C\'est ton propre compte. Rentre celui de l\'autre personne.');
       }
       client.touchConv(target, null, 0, 0, false);
       busy(false);
@@ -1290,9 +1503,11 @@
       busy(false);
       if (e.keyChanged && confirm(e.message + '\n\nAccepter la nouvelle clé ?')) {
         try {
-          await client.lookupPublicKey(pseudo, true);
-          var target2 = client.loadThread(pseudo).length > 0
-            ? pseudo : client.localAlias(pseudo);
+          await client.lookupPublicKey(identifier, true);
+          var target2 = client.loadThread(identifier).length > 0
+            ? identifier
+            : ((await client.canonicalPseudo(identifier))
+              || client.localAlias(identifier));
           client.touchConv(target2, null, 0, 0, false);
           openChat(target2);
           return;
@@ -1301,8 +1516,7 @@
       toast(e.message);
     }
   }
-
-  async function doSend() {
+    async function doSend() {
     var text = $('composerText').value.trim();
     if (!text || !openPseudo) return;
     if (text.length > PM.MAX_TEXT_LENGTH) {
@@ -1312,13 +1526,16 @@
     var date = Date.now();
     client.addLocalMessage(openPseudo, id, text, date, true, true);
     client.touchConv(openPseudo, text, date, 0, true);
-    $('composerText').value = '';
+$('composerText').value = '';
     autoGrow();
     renderChat();
+    // Champ prêt pour le message suivant, clavier ouvert.
+    $('composerText').focus();
     try {
       await client.sendMessage(openPseudo, id, text, date);
-      client.markSent(openPseudo, id);
+client.markSent(openPseudo, id);
       renderChat();
+      $('composerText').focus();
     } catch (e) {
       if (e.keyChanged && confirm(e.message + '\n\nAccepter la nouvelle clé et renvoyer ?')) {
         try {
@@ -1732,6 +1949,10 @@
     if (e.key === 'Enter') { e.preventDefault(); doFriendSearch(); }
   });
   $('startChatBtn').addEventListener('click', doStartChat);
+// Ne pas voler le focus au champ : le clavier reste ouvert.
+  $('sendBtn').addEventListener('pointerdown', function (e) {
+    e.preventDefault();
+  });
   $('sendBtn').addEventListener('click', doSend);
   buildEmojiPanel();
   $('emojiBtn').addEventListener('click', function () {
@@ -1806,13 +2027,15 @@
   });
   function openSettings() {
     $('myPseudoInfo').textContent = client.myPseudo()
-      ? 'Ton pseudo : @' + client.myPseudo() : '';
+      ? 'Ton compte : ' + displayId(client.myPseudo()) : '';
     renderMyProfile();
     updateNotifUi();
     show('info');
   }
   $('infoBtn').addEventListener('click', openSettings);
   $('settingsBtn').addEventListener('click', openSettings);
+  $('linkPhoneBtn').addEventListener('click', doLinkPhone);
+  $('unlinkPhoneBtn').addEventListener('click', doUnlinkPhone);
   $('changePseudoBtn').addEventListener('click', doChangePseudo);
   $('changeCodeBtn').addEventListener('click', doChangeCode);
   $('logoutBtn').addEventListener('click', doLogout);
@@ -1886,8 +2109,8 @@
       var chatParam = new URLSearchParams(window.location.search)
         .get('chat');
       if (chatParam) {
-        var chatPseudo = PM.normalizePseudo(chatParam);
-        if (!PM.validatePseudo(chatPseudo)
+        var chatPseudo = PM.normalizeIdentifier(chatParam);
+        if (!PM.validateIdentifier(chatPseudo)
             && chatPseudo !== client.myPseudo()) {
           openChat(chatPseudo);
         }
