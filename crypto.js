@@ -29,6 +29,27 @@
 //   dir/<numero>    alias {aliasTo:<pseudo>} si numéro lié ;
 //                     identifiant téléphone = chiffres internationaux
 //                     sans + ; phone en clair seulement si phoneShow
+//   stories/<owner> index {v:1,items:[{id,kind,mime,date,exp,
+//                     chunks,bytes,dur,keys}]} (feat:6, 24 h,
+//                     5 actives max/auteur, 720 Ko max, vidéo
+//                     30 s max ; keys[destinataire] = une clé de
+//                     session scellée par appareil feat>=6)
+//   storymedia/<owner>/<id>/<i> morceau chiffré {v:1,id,from,
+//                     date,iv,ct,mac,sig} (session 64 octets,
+//                     AES-128-CBC + HMAC + signature auteur,
+//                     AAD owner|story|id|i|date)
+// Demandes de messages (feat:6, état LOCAL pm_msg_requests,
+// aucun changement filaire pour l'expéditeur) : un inconnu
+// (ni ami, ni contact/conversation déjà acceptée, ni personne
+// à qui j'ai écrit) n'ouvre pas de discussion normale. Ses
+// 10 premiers messages max vont dans « Demandes de message »
+// (Amis) ; au-delà, contenu jeté sans stockage (accusé
+// technique seulement, pour purger la boîte, jamais de Vu).
+// Accepter déplace l'historique en discussion normale,
+// Ignorer supprime + silence 30 jours, Bloquer supprime et
+// empêche durablement messages/demandes d'ami/stories.
+// Acceptation/refus/blocage sont synchronisés à mes autres
+// appareils par copie ctl:sync \u0001MSGSYNC1|{...}.
 // Manifeste média (texte chiffré, boîte normale) :
 //   \u0001MEDIA1|<photo|voice>|<id>|<morceaux>|<octets>|<durée s>
 // Accusé Vu (texte chiffré, boîte normale, id propre aléatoire) :
@@ -58,10 +79,24 @@
   var MEDIA_CHUNK_CHARS = 40000;
   var MEDIA_MAX_CHUNKS = 8;
   var MEDIA_MAX_BYTES = 240 * 1024;
-  // Protocole 3.0 (identique au lot Android parallèle) : feat:3
-  // écrit partout où feat:2 l'était. SEEN1 inchangé : envoyé dès
-  // que le contact a feat >= 2.
-  var FEAT = 5;
+  // feat:6 = stories 24 h + demandes de messages des inconnus.
+  // SEEN1 inchangé : envoyé dès que le contact a feat >= 2.
+  var FEAT = 6;
+  // Stories (protocole commun Android/PWA, exact) : fichier
+  // 720*1024 octets max, base64 découpé en segments de
+  // 40 000 caractères, 24 morceaux max (donc ~720 000 octets
+  // utiles), vidéo 30 s max, 5 stories actives max par auteur,
+  // expiration date + 24 h.
+  var STORY_MAX_BYTES = 720 * 1024;
+  var STORY_CHUNK_CHARS = 40000;
+  var STORY_MAX_CHUNKS = 24;
+  var STORY_MAX_ACTIVE = 5;
+  var STORY_TTL_MS = 24 * 60 * 60 * 1000;
+  var STORY_VIDEO_MAX_SEC = 30;
+  // Demandes de messages : 10 messages max par expéditeur
+  // inconnu avant acceptation ; ignorer = silence 30 jours.
+  var MSG_REQUEST_MAX = 10;
+  var MSG_REFUSE_SILENCE_MS = 30 * 24 * 60 * 60 * 1000;
   var MAX_DEVICES = 5;
   var MAX_REDIRECTS = 3; // sauts movedTo suivis au maximum
   var DISPLAY_NAME_MAX = 40;
@@ -714,6 +749,16 @@ function identity() { return loadJson('pm_identity', null); }
       var mine = identity() && findDevice(devices, deviceId(), identity().pub);
       if (mine && identity().pub === mine.pub) {
         if (deviceId() !== mine.id) storage.set('pm_device_id', mine.id);
+        // Mise à jour feat:6 : annoncer cet appareil dès le
+        // premier usage (les stories ne sont chiffrées que
+        // pour les appareils feat>=6), une seule écriture.
+        if ((mine.feat || 0) < FEAT
+            || (parseInt(entry.feat, 10) || 0) < FEAT) {
+          mine.feat = FEAT;
+          mine.seen = Date.now();
+          putDevices(entry, devices);
+          await putJson('dir/' + me, entry);
+        }
       } else if (identity() && entry.pub === identity().pub) {
         devices = addOrReplaceDevice(devices, myDevice(identity().pub));
         putDevices(entry, devices);
@@ -1502,6 +1547,13 @@ var devices = devicesFromEntry(entry);
       }
       mutate(entry);
       entry.feat = FEAT;
+      // Photo/nom : annoncer aussi feat:6 sur CET appareil
+      // (devices[]), sinon les stories des autres ne seront
+      // pas chiffrées pour lui.
+      var myDev = findDevice(devices, deviceId(), identity().pub);
+      if (myDev) { myDev.feat = FEAT; myDev.seen = Date.now(); }
+      putDevices(entry, devices);
+      cacheDevices(me, devices);
       profileWriteGen++;
       await putJson('dir/' + me, entry);
       var profile = profileFromEntry(entry);
@@ -1567,6 +1619,13 @@ var devices = devicesFromEntry(entry);
       var deleted = loadJson('pm_deleted_convs', {});
       deleted[pseudo] = Date.now();
       saveJson('pm_deleted_convs', deleted);
+      // Discussion supprimée : sauf ami, un futur message de
+      // cette personne repassera par Demandes de message.
+      try {
+        var state = msgReqState();
+        var key = msgReqKey(state.accepted, pseudo);
+        if (key) { delete state.accepted[key]; saveMsgReqState(state); }
+      } catch (e) {}
     }
     function touchConv(pseudo, lastBody, date, unreadDelta, resetUnread) {
       var deleted = loadJson('pm_deleted_convs', {});
@@ -1887,6 +1946,14 @@ var devices = devicesFromEntry(entry);
       var recipient = await resolveRecipient(to);
       var dest = recipient.dest;
       if (dest === me && !control) return;
+      if (!control && isBlocked(dest)) {
+        throw WifiError('Tu as bloqué ' + displayId(dest)
+          + '. Débloque cette personne dans Amis pour lui écrire.');
+      }
+      // Écrire à quelqu'un = contact accepté (sa réponse ne
+      // passera pas par Demandes de message) ; une demande en
+      // attente de cette personne rejoint la discussion.
+      if (!control) acceptLocal(dest);
       var envelopes = [];
       for (var i = 0; i < recipient.devices.length; i++) {
         var d = recipient.devices[i];
@@ -1972,6 +2039,11 @@ var devices = devicesFromEntry(entry);
       var ownEntry = await assertOwnIdentityCurrent();
       var recipient = await resolveRecipient(to);
       var dest = recipient.dest;
+      if (isBlocked(dest)) {
+        throw WifiError('Tu as bloqué ' + displayId(dest)
+          + '. Débloque cette personne dans Amis pour lui écrire.');
+      }
+      acceptLocal(dest);
       var encoded = b64(data);
       var chunks = Math.ceil(encoded.length / MEDIA_CHUNK_CHARS);
       if (chunks > MEDIA_MAX_CHUNKS) {
@@ -2138,6 +2210,15 @@ var devices = devicesFromEntry(entry);
           if (fromMe && !isSync) {
             seenSet[seenKey] = true; seenChanged = true; continue;
           }
+          // Bloqué, ou ignoré récemment (silence 30 jours) et
+          // pas un contact accepté : jeté sans déchiffrement,
+          // sans discussion ni notification. L'accusé technique
+          // purge seulement la boîte (jamais de Vu).
+          if (!fromMe && !isSync && (isBlocked(m.from)
+              || (isRefusedSilenced(m.from)
+                && !isAcceptedSender(m.from)))) {
+            seenSet[seenKey] = true; seenChanged = true; continue;
+          }
           var threadPseudo = isSync ? null : threadPseudoFor(m.from);
           if (!isSync && loadThread(threadPseudo).some(function (lm) {
             return lm.id === m.id;
@@ -2193,6 +2274,7 @@ var devices = devicesFromEntry(entry);
                 var msgDate = sync.date || m.date;
                 var body = sync.text || '';
                 if (peer && msgId) {
+                  acceptLocal(peer);
                   var peerThread = threadPseudoFor(peer);
                   var syncManifest = parseMediaManifest(body);
                   if (syncManifest && !syncManifest.invalid) {
@@ -2231,10 +2313,21 @@ var devices = devicesFromEntry(entry);
                 }
               } else if (isSync
                   && text.indexOf('\u0001FRIENDSYNC1|') === 0) {
-                applyFriendSync(JSON.parse(text.substring(13)));
+                var friendSync = JSON.parse(text.substring(13));
+                applyFriendSync(friendSync);
+                if (friendSync.friendType === 'friend_accept') {
+                  acceptLocal(normalizeIdentifier(friendSync.peer || ''));
+                }
+              } else if (isSync
+                  && text.indexOf('\u0001MSGSYNC1|') === 0) {
+                applyMsgSync(JSON.parse(text.substring(10)));
               } else {
+                var knownSender = isAcceptedSender(m.from);
                 var seenReceipt = parseSeen(text);
-                if (seenReceipt) {
+                if (seenReceipt && !knownSender) {
+                  // Vu d'un inconnu : jamais affiche, jamais de
+                  // discussion creee pour un accuse.
+                } else if (seenReceipt) {
                   if (!seenReceipt.invalid
                       && markSeenUpTo(threadPseudo, seenReceipt.date)
                       && receiptUpdates.indexOf(threadPseudo) < 0) {
@@ -2242,7 +2335,16 @@ var devices = devicesFromEntry(entry);
                   }
                 } else {
                   var manifest = parseMediaManifest(text);
-                  if (manifest && !manifest.invalid) {
+                  if (manifest && !manifest.invalid && !knownSender
+                      && pendingRequestFor(m.from)
+                      && (pendingRequestFor(m.from).msgs || []).length
+                        >= MSG_REQUEST_MAX) {
+                    // Au-dela de 10 : contenu ni telecharge ni
+                    // stocke, compteur local seulement.
+                    addPendingMessage(m.from, { id: m.id,
+                      body: mediaPreview(manifest.kind),
+                      date: m.date, mine: false });
+                  } else if (manifest && !manifest.invalid) {
                     var data = null;
                     try {
                       data = await fetchMedia(m.from, manifest.kind,
@@ -2253,7 +2355,13 @@ var devices = devicesFromEntry(entry);
                         processed = false;
                       } else throw eMedia;
                     }
-                    if (data != null) {
+                    if (data != null && !knownSender) {
+                      addPendingMessage(m.from, { id: m.id,
+                        body: mediaPreview(manifest.kind),
+                        date: m.date, mine: false, kind: manifest.kind,
+                        media: mediaDataUrl(manifest.kind, data),
+                        dur: manifest.dur });
+                    } else if (data != null) {
                       addLocalMedia(threadPseudo, m.id, manifest.kind,
                         mediaDataUrl(manifest.kind, data),
                         manifest.dur, m.date, false, false);
@@ -2269,6 +2377,9 @@ var devices = devicesFromEntry(entry);
                   } else if (typeof text === 'string'
                       && text.charCodeAt(0) === 1) {
                     // Contrôle inconnu : jamais affiché.
+                  } else if (!knownSender) {
+                    addPendingMessage(m.from, { id: m.id, body: text,
+                      date: m.date, mine: false });
                   } else {
                     addLocalMessage(threadPseudo, m.id, text, m.date,
                       false, false);
@@ -2582,6 +2693,10 @@ var devices = devicesFromEntry(entry);
       if (real === me) {
         throw WifiError('Tu ne peux pas t\'ajouter toi-même.');
       }
+      if (isBlocked(real)) {
+        throw WifiError('Tu as bloqué ' + displayId(real)
+          + '. Débloque cette personne dans Amis d\'abord.');
+      }
       var state = friendsState();
       if (friendSection(state, 'friends')[real]) {
         throw WifiError(displayId(real) + ' est déjà ton ami.');
@@ -2633,6 +2748,9 @@ var devices = devicesFromEntry(entry);
         friendSection(state, 'refused')[pseudo] = Date.now();
       }
       saveFriendsState(state);
+      // Ami accepté = contact accepté : sa demande de messages
+      // éventuelle rejoint la discussion normale.
+      if (accept) acceptLocal(pseudo);
       await sendFriendSync(accept ? 'friend_accept' : 'friend_refuse',
         pseudo, incoming.name || '');
     }
@@ -2695,6 +2813,7 @@ var devices = devicesFromEntry(entry);
                 || date > now + 24 * 60 * 60 * 1000) {
               continue; // expiré / incohérent : purgé
             }
+            if (isBlocked(from)) continue; // bloqué : purgé en silence
             var plain;
             try {
               var sender = await resolveDestination(from);
@@ -2771,6 +2890,720 @@ var devices = devicesFromEntry(entry);
       return changed;
     }
 
+// ---------- Demandes de messages des inconnus (feat:6) ----------
+// État 100 % local (pm_msg_requests), aucun changement pour
+// l'expéditeur : il envoie comme avant, c'est la réception
+// qui classe. Inconnu = ni ami, ni contact/conversation déjà
+// acceptée, ni personne à qui j'ai écrit (envoi = acceptation),
+// ni demande d'ami envoyée par moi. Les conversations/amis
+// existants avant la mise à jour sont acceptés d'office
+// (amorçage unique). 10 messages max stockés par expéditeur ;
+// au-delà, contenu jeté sans stockage ni notification, seul
+// un accusé technique purge la boîte (jamais de Vu).
+// Ignorer = suppression + silence 30 jours (nouveaux messages
+// jetés en silence, puis une nouvelle demande redevient
+// possible). Bloquer = suppression + rejet durable des
+// messages, demandes d'ami et stories, jusqu'à déblocage.
+// Accepter/ignorer/bloquer/débloquer sont synchronisés à mes
+// autres appareils (copie ctl:sync MSGSYNC1) ; chaque appareil
+// reçoit sa propre copie des messages, donc sa propre demande,
+// que la synchro résout aussi.
+var messageRequestPrompts = [];
+function queueMessageRequestPrompt(pseudo) {
+  if (pseudo && messageRequestPrompts.indexOf(pseudo) < 0) {
+    messageRequestPrompts.push(pseudo);
+  }
+}
+function drainMessageRequestPrompts() {
+  var out = messageRequestPrompts;
+  messageRequestPrompts = [];
+  return out;
+}
+function emptyMsgReqState(owner) {
+  return { owner: owner || '', seeded: true, pending: {},
+    accepted: {}, refused: {}, blocked: {} };
+}
+function msgReqState() {
+  var me = myPseudo();
+  var state = loadJson('pm_msg_requests', null);
+  if (!state || typeof state !== 'object') state = null;
+  if (!me) return state || emptyMsgReqState('');
+  if (state && state.owner && state.owner !== me
+      && resolveLocalAlias(state.owner) !== me) {
+    return emptyMsgReqState(me); // autre compte : pas d'héritage
+  }
+  if (!state) {
+    state = emptyMsgReqState(me);
+    state.seeded = false;
+  }
+  state.owner = me;
+  ['pending', 'accepted', 'refused', 'blocked'].forEach(function (k) {
+    if (!state[k] || typeof state[k] !== 'object') state[k] = {};
+  });
+  if (!state.seeded) {
+    // Amorçage mise à jour : amis + conversations existantes
+    // sont des contacts déjà acceptés, jamais des inconnus.
+    friends().forEach(function (f) {
+      state.accepted[f.pseudo] = state.accepted[f.pseudo] || 1;
+    });
+    loadConvs().forEach(function (c) {
+      state.accepted[c.pseudo] = state.accepted[c.pseudo] || 1;
+    });
+    state.seeded = true;
+    saveJson('pm_msg_requests', state);
+  }
+  return state;
+}
+function saveMsgReqState(state) {
+  state.owner = myPseudo() || state.owner || '';
+  saveJson('pm_msg_requests', state);
+}
+// Clé d'un pseudo dans une section, en tenant compte des
+// alias de changement de @ (ancien et nouveau = même personne).
+function msgReqKey(section, pseudo) {
+  if (!section || !pseudo) return null;
+  if (section[pseudo]) return pseudo;
+  var target = resolveLocalAlias(pseudo);
+  var keys = Object.keys(section);
+  for (var i = 0; i < keys.length; i++) {
+    if (resolveLocalAlias(keys[i]) === target) return keys[i];
+  }
+  return null;
+}
+function isBlocked(pseudo) {
+  return !!msgReqKey(msgReqState().blocked, pseudo);
+}
+function isRefusedSilenced(pseudo) {
+  var state = msgReqState();
+  var key = msgReqKey(state.refused, pseudo);
+  if (!key) return false;
+  return Date.now() - (state.refused[key] || 0)
+    < MSG_REFUSE_SILENCE_MS;
+}
+function isAcceptedSender(from) {
+  if (!from || from === myPseudo()) return true;
+  var state = msgReqState();
+  if (msgReqKey(state.accepted, from)) return true;
+  var fState = friendsState();
+  if (msgReqKey(friendSection(fState, 'friends'), from)) return true;
+  if (msgReqKey(friendSection(fState, 'outgoing'), from)) return true;
+  var threadPseudo = threadPseudoFor(from);
+  if (loadConvs().some(function (c) {
+    return resolveLocalAlias(c.pseudo) === resolveLocalAlias(from);
+  })) return true;
+  if (loadThread(threadPseudo).length > 0) return true;
+  return false;
+}
+function pendingRequestFor(from) {
+  var state = msgReqState();
+  var key = msgReqKey(state.pending, from);
+  return key ? state.pending[key] : null;
+}
+function messageRequests() {
+  var state = msgReqState();
+  return Object.keys(state.pending).map(function (pseudo) {
+    var p = state.pending[pseudo] || {};
+    var msgs = (p.msgs || []).slice()
+      .sort(function (a, b) { return a.date - b.date; });
+    return {
+      pseudo: pseudo, msgs: msgs, count: msgs.length,
+      overflow: p.overflow || 0,
+      date: p.date || (msgs.length ? msgs[0].date : 0),
+      lastDate: p.lastDate
+        || (msgs.length ? msgs[msgs.length - 1].date : 0),
+      name: contactProfile(pseudo).name
+    };
+  }).sort(function (a, b) { return b.lastDate - a.lastDate; });
+}
+function pendingMessageRequestCount() {
+  return messageRequests().length;
+}
+function blockedUsers() {
+  var state = msgReqState();
+  return Object.keys(state.blocked).map(function (pseudo) {
+    return { pseudo: pseudo, date: state.blocked[pseudo] || 0,
+      name: contactProfile(pseudo).name };
+  }).sort(function (a, b) { return b.date - a.date; });
+}
+function messageRequestStateFor(pseudo) {
+  var state = msgReqState();
+  if (msgReqKey(state.blocked, pseudo)) return 'blocked';
+  if (msgReqKey(state.pending, pseudo)) return 'pending';
+  if (isAcceptedSender(pseudo)) return 'accepted';
+  if (isRefusedSilenced(pseudo)) return 'refused';
+  return '';
+}
+// Ajoute un message d'inconnu à sa demande (10 max stockés).
+// Retourne 'stored', 'duplicate' ou 'overflow' (jeté).
+function addPendingMessage(from, msg) {
+  var state = msgReqState();
+  var key = msgReqKey(state.pending, from) || from;
+  var isNew = !state.pending[key];
+  var p = state.pending[key] || {
+    date: msg.date || Date.now(), lastDate: 0, overflow: 0, msgs: []
+  };
+  if (!Array.isArray(p.msgs)) p.msgs = [];
+  if (p.msgs.some(function (m) { return m.id === msg.id; })) {
+    return 'duplicate';
+  }
+  p.lastDate = Math.max(p.lastDate || 0, msg.date || 0);
+  if (p.msgs.length >= MSG_REQUEST_MAX) {
+    p.overflow = (p.overflow || 0) + 1;
+    state.pending[key] = p;
+    saveMsgReqState(state);
+    return 'overflow';
+  }
+  p.msgs.push(msg);
+  p.msgs.sort(function (a, b) { return a.date - b.date; });
+  state.pending[key] = p;
+  saveMsgReqState(state);
+  if (isNew) queueMessageRequestPrompt(key);
+  return 'stored';
+}
+// Déplace la demande en discussion normale + marque accepté.
+// Local seulement (la synchro est faite par l'appelant public).
+function acceptLocal(pseudo) {
+  var state = msgReqState();
+  var key = msgReqKey(state.pending, pseudo);
+  var moved = 0, lastBody = null, lastDate = 0;
+  if (key) {
+    var msgs = (state.pending[key].msgs || []).slice()
+      .sort(function (a, b) { return a.date - b.date; });
+    msgs.forEach(function (m) {
+      if (m.kind && m.media) {
+        addLocalMedia(key, m.id, m.kind, m.media, m.dur || 0,
+          m.date, false, false);
+      } else {
+        addLocalMessage(key, m.id, m.body || '', m.date, false, false);
+      }
+      moved++;
+      lastBody = m.body || lastBody;
+      lastDate = Math.max(lastDate, m.date || 0);
+    });
+    delete state.pending[key];
+    if (moved) touchConv(key, lastBody, lastDate, moved, false);
+  }
+  var acceptedKey = key || pseudo;
+  state.accepted[acceptedKey] = Date.now();
+  var refusedKey = msgReqKey(state.refused, pseudo);
+  if (refusedKey) delete state.refused[refusedKey];
+  saveMsgReqState(state);
+  return moved;
+}
+async function sendMsgSync(type, peer) {
+  try {
+    var me = myPseudo();
+    var ownEntry = await assertOwnIdentityCurrent();
+    if (!me || ownEntry == null) return;
+    var date = Date.now();
+    var plain = '\u0001MSGSYNC1|' + JSON.stringify({
+      type: type, peer: peer, date: date
+    });
+    var copies = [];
+    var others = devicesFromEntry(ownEntry).filter(function (d) {
+      return d.id !== deviceId();
+    });
+    for (var i = 0; i < others.length; i++) {
+      var syncId = newEnvelopeId() + '-msgsync-' + others[i].id;
+      var sealed = await seal(plain, others[i].pub,
+        identity().priv, aad(me, me, syncId, date));
+      copies.push(envelope(syncId, me, me, date, others[i].id,
+        deviceId(), 'sync', sealed));
+    }
+    if (copies.length) {
+      await putEnvelopes(me, copies, 'Boîte de synchronisation pleine.');
+    }
+  } catch (e) { /* bonus multi-appareils, jamais bloquant */ }
+}
+function applyMsgSync(sync) {
+  var peer = normalizeIdentifier(sync.peer || '');
+  if (!peer) return;
+  if (sync.type === 'accept') {
+    acceptLocal(peer);
+  } else if (sync.type === 'refuse') {
+    var s1 = msgReqState();
+    var k1 = msgReqKey(s1.pending, peer);
+    if (k1) delete s1.pending[k1];
+    s1.refused[peer] = sync.date || Date.now();
+    saveMsgReqState(s1);
+  } else if (sync.type === 'block') {
+    blockLocal(peer, sync.date);
+  } else if (sync.type === 'unblock') {
+    var s2 = msgReqState();
+    var k2 = msgReqKey(s2.blocked, peer);
+    if (k2) { delete s2.blocked[k2]; saveMsgReqState(s2); }
+  }
+}
+function blockLocal(pseudo, date) {
+  var state = msgReqState();
+  var key = msgReqKey(state.pending, pseudo);
+  if (key) delete state.pending[key];
+  var acceptedKey = msgReqKey(state.accepted, pseudo);
+  if (acceptedKey) delete state.accepted[acceptedKey];
+  state.blocked[pseudo] = date || Date.now();
+  saveMsgReqState(state);
+  // Bloquer un ami le retire aussi des amis (local, en silence).
+  var fState = friendsState();
+  var friendKey = msgReqKey(friendSection(fState, 'friends'), pseudo);
+  if (friendKey) {
+    delete friendSection(fState, 'friends')[friendKey];
+    friendSection(fState, 'removed')[friendKey] = Date.now();
+    saveFriendsState(fState);
+  }
+}
+async function acceptMessageRequest(pseudo) {
+  pseudo = normalizeIdentifier(pseudo);
+  var moved = acceptLocal(pseudo);
+  await sendMsgSync('accept', pseudo);
+  return moved;
+}
+// Ignorer (refuser) : demande supprimée, silence 30 jours.
+async function refuseMessageRequest(pseudo) {
+  pseudo = normalizeIdentifier(pseudo);
+  var state = msgReqState();
+  var key = msgReqKey(state.pending, pseudo);
+  if (key) delete state.pending[key];
+  state.refused[pseudo] = Date.now();
+  saveMsgReqState(state);
+  await sendMsgSync('refuse', pseudo);
+}
+async function blockUser(pseudo) {
+  pseudo = normalizeIdentifier(pseudo);
+  blockLocal(pseudo);
+  await sendMsgSync('block', pseudo);
+}
+async function unblockUser(pseudo) {
+  pseudo = normalizeIdentifier(pseudo);
+  var state = msgReqState();
+  var key = msgReqKey(state.blocked, pseudo);
+  if (key) delete state.blocked[key];
+  saveMsgReqState(state);
+  await sendMsgSync('unblock', pseudo);
+}
+
+// ---------- Stories 24 h (feat:6, protocole commun) ----------
+// Index stories/<owner>, morceaux storymedia/<owner>/<id>/<i>.
+// Session aléatoire 64 octets : AES-128-CBC session[0:16],
+// HMAC session[32:64] sur aad||iv||ct, signature auteur sur
+// aad||iv||ct||mac, aad = owner|story|id|i|date (utf8).
+// La session (base64) est scellée par appareil destinataire
+// feat>=6 : seal(b64(session), pub, priv auteur,
+// aad(owner, destinataire, 'storykey-'+id, date)).
+// Audience : amis + contacts de conversations + moi, moins
+// les bloqués ; annuaire résolu, introuvables ignorés.
+// Mes propres appareils sont toujours inclus (relire ma
+// story ici et sur mes autres appareils).
+function storyAad(owner, id, i, date) {
+  return utf8(owner + '|story|' + id + '|' + i + '|' + date);
+}
+function validStoryItem(item, now) {
+  if (!item || typeof item !== 'object') return false;
+  if (!item.id || typeof item.id !== 'string'
+      || /[^A-Za-z0-9._-]/.test(item.id)) return false;
+  if (item.kind !== 'photo' && item.kind !== 'video') return false;
+  if (!item.mime || typeof item.mime !== 'string'
+      || item.mime.length > 80) return false;
+  if (item.kind === 'photo' && item.mime.indexOf('image/') !== 0) {
+    return false;
+  }
+  if (item.kind === 'video' && item.mime.indexOf('video/') !== 0) {
+    return false;
+  }
+  var date = Number(item.date), exp = Number(item.exp);
+  var chunks = Number(item.chunks), bytes = Number(item.bytes);
+  var dur = Number(item.dur || 0);
+  if (!(date > 0) || !(exp > now) || exp <= date) return false;
+  if (!(chunks >= 1 && chunks <= STORY_MAX_CHUNKS
+      && Math.floor(chunks) === chunks)) return false;
+  if (!(bytes >= 1 && bytes <= STORY_MAX_BYTES)) return false;
+  if (!(dur >= 0 && dur <= STORY_VIDEO_MAX_SEC)) return false;
+  if (!item.keys || typeof item.keys !== 'object') return false;
+  return true;
+}
+function myStoryKeyEntry(item) {
+  var me = myPseudo();
+  var list = (item.keys && item.keys[me]) || [];
+  if (!Array.isArray(list)) return null;
+  for (var i = 0; i < list.length; i++) {
+    var k = list[i];
+    if (k && k.dev === deviceId()
+        && k.wk && k.iv && k.ct && k.mac && k.sig) return k;
+  }
+  return null;
+}
+async function deleteStoryChunks(owner, item) {
+  var chunks = Math.min(Number(item.chunks) || 0, STORY_MAX_CHUNKS);
+  for (var i = 0; i < chunks; i++) {
+    try {
+      await request('DELETE',
+        'storymedia/' + owner + '/' + item.id + '/' + i, null);
+    } catch (e) { /* nettoyage best effort */ }
+  }
+}
+// Nettoie MES stories expirées (index + morceaux). Jamais
+// celles des autres. Retourne les items actifs restants.
+async function cleanupMyExpiredStories() {
+  var me = myPseudo();
+  if (!me) return [];
+  var index = await getJson('stories/' + me);
+  var items = (index && Array.isArray(index.items)) ? index.items : [];
+  var now = Date.now();
+  var active = [], expired = [];
+  items.forEach(function (item) {
+    if (item && Number(item.exp) > now) active.push(item);
+    else if (item && item.id) expired.push(item);
+  });
+  if (expired.length) {
+    await putJson('stories/' + me, { v: 1, items: active });
+    for (var i = 0; i < expired.length; i++) {
+      await deleteStoryChunks(me, expired[i]);
+    }
+  }
+  return active;
+}
+function storyAudiencePseudos() {
+  var me = myPseudo();
+  var out = [], seen = {};
+  function add(p) {
+    p = normalizeIdentifier(p || '');
+    if (!p || seen[p]) return;
+    if (p !== me && isBlocked(p)) return;
+    seen[p] = true;
+    out.push(p);
+  }
+  add(me);
+  friends().forEach(function (f) { add(f.pseudo); });
+  loadConvs().forEach(function (c) { add(c.pseudo); });
+  return out;
+}
+async function publishStory(kindOrOpts, mime, data, dur, onProgress) {
+  var opts = (kindOrOpts && typeof kindOrOpts === 'object')
+    ? kindOrOpts : null;
+  var kind = opts ? opts.kind : kindOrOpts;
+  mime = opts ? opts.mime : mime;
+  data = opts ? (opts.data || opts.bytes) : data;
+  dur = opts ? (opts.dur || 0) : (dur || 0);
+  onProgress = opts ? opts.onProgress : onProgress;
+  var me = myPseudo();
+  if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+  if (kind !== 'photo' && kind !== 'video') {
+    throw WifiError('Story : photo ou vidéo uniquement.');
+  }
+  if (data && data instanceof ArrayBuffer) data = new Uint8Array(data);
+  if (!data || !data.length) throw WifiError('Story vide.');
+  if (data.length > STORY_MAX_BYTES) {
+    throw WifiError('Story trop lourde : 720 Ko maximum'
+      + (kind === 'video'
+        ? ' (vidéo très courte et légère, aucun transcodage ici).'
+        : '.'));
+  }
+  dur = Math.round(Number(dur) || 0);
+  if (kind === 'video' && dur > STORY_VIDEO_MAX_SEC) {
+    throw WifiError('Vidéo trop longue pour une story : 30 secondes maximum.');
+  }
+  if (kind === 'photo') dur = 0;
+  if (!mime) mime = kind === 'photo' ? 'image/jpeg' : 'video/mp4';
+  var encoded = b64(data);
+  var chunks = Math.ceil(encoded.length / STORY_CHUNK_CHARS);
+  if (chunks > STORY_MAX_CHUNKS) {
+    throw WifiError('Story trop lourde : 720 Ko maximum'
+      + ' (24 morceaux chiffrés maximum).');
+  }
+  var ownEntry = await assertOwnIdentityCurrent();
+  // Expirées nettoyées d'abord, plafond vérifié avant envoi.
+  var active = await cleanupMyExpiredStories();
+  if (active.length >= STORY_MAX_ACTIVE) {
+    throw WifiError('Tu as déjà ' + STORY_MAX_ACTIVE
+      + ' stories actives (maximum). Supprime-en une ou attends'
+      + ' qu\'une expire (24 h).');
+  }
+  var id = newEnvelopeId();
+  var date = Date.now();
+  var exp = date + STORY_TTL_MS;
+  var session = randomBytes(64);
+  // Audience : résolution annuaire, introuvables ignorés,
+  // appareils feat>=6 (mes appareils toujours inclus).
+  var keys = {};
+  var audience = storyAudiencePseudos();
+  for (var a = 0; a < audience.length; a++) {
+    var recipient = audience[a];
+    var devices = null, canonical = recipient;
+    if (recipient === me) {
+      devices = ownEntry ? devicesFromEntry(ownEntry) : [];
+      if (!devices.length && identity()) {
+        devices = [{ id: deviceId(), pub: identity().pub, feat: FEAT }];
+      }
+    } else {
+      try {
+        var resolved = await resolveDestination(recipient);
+        if (!resolved.entry) continue; // introuvable : ignoré
+        await acceptResolvedKey(recipient, resolved, false);
+        canonical = resolved.pseudo;
+        if (isBlocked(canonical)) continue;
+        devices = devicesFromEntry(resolved.entry)
+          .filter(function (d) { return (d.feat || 0) >= FEAT; });
+      } catch (e) { continue; } // introuvable/clé changée : ignoré
+    }
+    if (!devices || !devices.length) continue;
+    var list = keys[canonical] || [];
+    for (var d = 0; d < devices.length; d++) {
+      if (list.some(function (k) { return k.dev === devices[d].id; })) {
+        continue;
+      }
+      var sealedKey = await seal(b64(session), devices[d].pub,
+        identity().priv, aad(me, canonical, 'storykey-' + id, date));
+      list.push({ dev: devices[d].id, wk: sealedKey.wk,
+        iv: sealedKey.iv, ct: sealedKey.ct, mac: sealedKey.mac,
+        sig: sealedKey.sig });
+    }
+    if (list.length) keys[canonical] = list;
+  }
+  // Morceaux chiffrés d'abord, index ensuite.
+  try {
+    for (var i = 0; i < chunks; i++) {
+      var segment = encoded.substring(i * STORY_CHUNK_CHARS,
+        Math.min(encoded.length, (i + 1) * STORY_CHUNK_CHARS));
+      var iv = randomBytes(16);
+      var ct = await aesCbc(true, session.subarray(0, 16), iv,
+        utf8(segment));
+      var aadBytes = storyAad(me, id, i, date);
+      var macValue = await hmac(session.subarray(32, 64),
+        concat([aadBytes, iv, ct]));
+      var signature = await sign(identity().priv,
+        concat([aadBytes, iv, ct, macValue]));
+      await putJson('storymedia/' + me + '/' + id + '/' + i, {
+        v: 1, id: id, from: me, date: date,
+        iv: b64(iv), ct: b64(ct), mac: b64(macValue),
+        sig: b64(signature)
+      });
+      if (onProgress) onProgress(i + 1, chunks);
+    }
+  } catch (e) {
+    await deleteStoryChunks(me, { id: id, chunks: chunks });
+    throw e;
+  }
+  var item = { id: id, kind: kind, mime: mime, date: date,
+    exp: exp, chunks: chunks, bytes: data.length, dur: dur,
+    keys: keys };
+  // Index : fusion avec relecture (autre appareil / course).
+  for (var attempt = 0; attempt < 3; attempt++) {
+    var index = await getJson('stories/' + me);
+    var items = (index && Array.isArray(index.items))
+      ? index.items : [];
+    var now = Date.now();
+    var kept = items.filter(function (it) {
+      return it && it.id !== id && Number(it.exp) > now;
+    });
+    if (kept.length >= STORY_MAX_ACTIVE) {
+      await deleteStoryChunks(me, item);
+      throw WifiError('Tu as déjà ' + STORY_MAX_ACTIVE
+        + ' stories actives (maximum). Supprime-en une ou attends'
+        + ' qu\'une expire (24 h).');
+    }
+    kept.push(item);
+    await putJson('stories/' + me, { v: 1, items: kept });
+    var verify = await getJson('stories/' + me);
+    var present = verify && Array.isArray(verify.items)
+      && verify.items.some(function (it) { return it && it.id === id; });
+    if (present) {
+      item.owner = me;
+      item.mine = true;
+      return item;
+    }
+  }
+  await deleteStoryChunks(me, item);
+  throw WifiError('Publication de la story impossible pour le moment, réessaie.');
+}
+// Métadonnées seulement (aucun téléchargement de morceaux) :
+// moi + amis + contacts de conversations, hors bloqués,
+// expirées et stories non chiffrées pour cet appareil ignorées.
+async function listStories() {
+  var me = myPseudo();
+  if (!me) return [];
+  await assertOwnIdentityCurrent();
+  await cleanupMyExpiredStories();
+  var authors = storyAudiencePseudos();
+  var now = Date.now();
+  var groups = [];
+  for (var a = 0; a < authors.length; a++) {
+    var requested = authors[a];
+    var owner = requested;
+    if (requested !== me) {
+      try {
+        var resolved = await resolveDestination(requested);
+        if (!resolved.entry) continue;
+        await acceptResolvedKey(requested, resolved, false);
+        owner = resolved.pseudo;
+        if (isBlocked(owner)) continue;
+        if (groups.some(function (g) { return g.owner === owner; })) {
+          continue;
+        }
+      } catch (e) { continue; }
+    }
+    var index = null;
+    try { index = await getJson('stories/' + owner); }
+    catch (e) { continue; }
+    var items = (index && Array.isArray(index.items))
+      ? index.items : [];
+    var visible = items.filter(function (item) {
+      return validStoryItem(item, now) && !!myStoryKeyEntry(item);
+    }).map(function (item) {
+      return { owner: owner, mine: owner === me, id: item.id,
+        kind: item.kind, mime: item.mime, date: Number(item.date),
+        exp: Number(item.exp), chunks: Number(item.chunks),
+        bytes: Number(item.bytes), dur: Number(item.dur || 0),
+        keys: item.keys };
+    }).sort(function (x, y) { return x.date - y.date; });
+    if (visible.length) {
+      groups.push({ owner: owner, mine: owner === me,
+        items: visible,
+        lastDate: visible[visible.length - 1].date });
+    }
+  }
+  groups.sort(function (x, y) {
+    if (x.mine !== y.mine) return x.mine ? -1 : 1;
+    return y.lastDate - x.lastDate;
+  });
+  return groups;
+}
+// Télécharge + déchiffre une story à l'ouverture seulement.
+// Vérifie signature auteur, MAC et taille exacte.
+async function fetchStory(itemOrOwner, maybeId, onProgress) {
+  var me = myPseudo();
+  if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+  var item = null, owner = null;
+  if (itemOrOwner && typeof itemOrOwner === 'object') {
+    item = itemOrOwner;
+    owner = item.owner || me;
+    if (typeof maybeId === 'function') onProgress = maybeId;
+  } else {
+    owner = normalizeIdentifier(itemOrOwner || '');
+    var groups = await listStories();
+    for (var g = 0; g < groups.length; g++) {
+      if (groups[g].owner !== owner) continue;
+      for (var j = 0; j < groups[g].items.length; j++) {
+        if (groups[g].items[j].id === maybeId) {
+          item = groups[g].items[j];
+        }
+      }
+    }
+    if (!item) {
+      throw WifiError('Cette story n\'est plus disponible'
+        + ' (expirée, supprimée ou pas pour cet appareil).');
+    }
+  }
+  if (owner !== me && isBlocked(owner)) {
+    throw WifiError('Tu as bloqué ' + displayId(owner) + '.');
+  }
+  if (!validStoryItem(item, Date.now())) {
+    throw WifiError('Cette story a expiré ou est invalide.');
+  }
+  var keyEntry = myStoryKeyEntry(item);
+  if (!keyEntry) {
+    throw WifiError('Cette story n\'a pas été chiffrée pour cet appareil.');
+  }
+  // Clés publiques de l'auteur (signature + ouverture de la
+  // clé de session scellée).
+  var authorDevices = [];
+  if (owner === me) {
+    var ownEntry = await assertOwnIdentityCurrent();
+    authorDevices = ownEntry ? devicesFromEntry(ownEntry) : [];
+    if (identity() && !authorDevices.some(function (d) {
+      return d.pub === identity().pub;
+    })) {
+      authorDevices.push({ id: deviceId(), pub: identity().pub,
+        feat: FEAT });
+    }
+  } else {
+    var resolved = await resolveDestination(owner);
+    if (!resolved.entry) {
+      throw WifiError('Auteur de la story introuvable.');
+    }
+    await acceptResolvedKey(owner, resolved, false);
+    authorDevices = devicesFromEntry(resolved.entry);
+  }
+  if (!authorDevices.length) {
+    throw WifiError('Auteur de la story introuvable.');
+  }
+  var session = null, lastErr = null;
+  for (var d = 0; d < authorDevices.length && !session; d++) {
+    try {
+      var opened = await open(keyEntry, identity().priv,
+        authorDevices[d].pub,
+        aad(owner, me, 'storykey-' + item.id, item.date));
+      var candidate = unb64(opened);
+      if (candidate.length === 64) session = candidate;
+    } catch (e) { lastErr = e; }
+  }
+  if (!session) {
+    throw WifiError('Clé de story illisible pour cet appareil.');
+  }
+  var encoded = '';
+  for (var i = 0; i < item.chunks; i++) {
+    var entry = await getJson(
+      'storymedia/' + owner + '/' + item.id + '/' + i);
+    if (!entry || entry.id !== item.id || entry.from !== owner
+        || Number(entry.date) !== Number(item.date)) {
+      throw WifiError('Morceau de story manquant ou incohérent.');
+    }
+    var iv = unb64(entry.iv), ct = unb64(entry.ct);
+    var macValue = unb64(entry.mac), signature = unb64(entry.sig);
+    var aadBytes = storyAad(owner, item.id, i, item.date);
+    var sigOk = false;
+    for (var s = 0; s < authorDevices.length && !sigOk; s++) {
+      try {
+        sigOk = await verify(authorDevices[s].pub, signature,
+          concat([aadBytes, iv, ct, macValue]));
+      } catch (e) { sigOk = false; }
+    }
+    if (!sigOk) throw WifiError('Signature de story invalide.');
+    var expectedMac = await hmac(session.subarray(32, 64),
+      concat([aadBytes, iv, ct]));
+    if (!constantTimeEquals(expectedMac, macValue)) {
+      throw WifiError('Story altérée (MAC invalide).');
+    }
+    var plain = await aesCbc(false, session.subarray(0, 16), iv, ct);
+    encoded += fromUtf8(plain);
+    if (onProgress) onProgress(i + 1, item.chunks);
+  }
+  var data = unb64(encoded);
+  if (data.length !== Number(item.bytes)) {
+    throw WifiError('Taille de story incohérente.');
+  }
+  return { owner: owner, mine: owner === me, id: item.id,
+    kind: item.kind, mime: item.mime, date: Number(item.date),
+    exp: Number(item.exp), dur: Number(item.dur || 0), data: data };
+}
+async function deleteStory(itemOrId) {
+  var me = myPseudo();
+  if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+  var id = (itemOrId && typeof itemOrId === 'object')
+    ? itemOrId.id : itemOrId;
+  var owner = (itemOrId && typeof itemOrId === 'object')
+    ? (itemOrId.owner || me) : me;
+  if (owner !== me) {
+    throw WifiError('Tu ne peux supprimer que tes propres stories.');
+  }
+  await assertOwnIdentityCurrent();
+  var index = await getJson('stories/' + me);
+  var items = (index && Array.isArray(index.items)) ? index.items : [];
+  var now = Date.now();
+  var target = null, kept = [], expired = [];
+  items.forEach(function (item) {
+    if (!item || !item.id) return;
+    if (item.id === id) target = item;
+    else if (Number(item.exp) > now) kept.push(item);
+    else expired.push(item);
+  });
+  await putJson('stories/' + me, { v: 1, items: kept });
+  if (target) await deleteStoryChunks(me, target);
+  for (var i = 0; i < expired.length; i++) {
+    await deleteStoryChunks(me, expired[i]);
+  }
+  return !!target;
+}
+
+
         return {
       myPseudo: myPseudo,
       hasIdentity: function () { return !!myPseudo(); },
@@ -2843,7 +3676,21 @@ var devices = devicesFromEntry(entry);
           normalizeIdentifier(id));
         return resolved.entry == null ? null : resolved.pseudo;
       },
-      publishSearchIndex: publishSearchIndex
+      publishSearchIndex: publishSearchIndex,
+      publishStory: publishStory,
+      listStories: listStories,
+      fetchStory: fetchStory,
+      deleteStory: deleteStory,
+      messageRequests: messageRequests,
+      pendingMessageRequestCount: pendingMessageRequestCount,
+      acceptMessageRequest: acceptMessageRequest,
+      refuseMessageRequest: refuseMessageRequest,
+      blockUser: blockUser,
+      unblockUser: unblockUser,
+      blockedUsers: blockedUsers,
+      isBlocked: isBlocked,
+      messageRequestStateFor: messageRequestStateFor,
+      drainMessageRequestPrompts: drainMessageRequestPrompts
     };
   }
 
@@ -2864,6 +3711,13 @@ var devices = devicesFromEntry(entry);
     MEDIA_CHUNK_CHARS: MEDIA_CHUNK_CHARS,
     MEDIA_MAX_CHUNKS: MEDIA_MAX_CHUNKS,
     MEDIA_MAX_BYTES: MEDIA_MAX_BYTES,
+    STORY_MAX_BYTES: STORY_MAX_BYTES,
+    STORY_CHUNK_CHARS: STORY_CHUNK_CHARS,
+    STORY_MAX_CHUNKS: STORY_MAX_CHUNKS,
+    STORY_MAX_ACTIVE: STORY_MAX_ACTIVE,
+    STORY_TTL_MS: STORY_TTL_MS,
+    STORY_VIDEO_MAX_SEC: STORY_VIDEO_MAX_SEC,
+    MSG_REQUEST_MAX: MSG_REQUEST_MAX,
     parseMediaManifest: parseMediaManifest,
     parseSeen: parseSeen,
     cleanDisplayName: cleanDisplayName,

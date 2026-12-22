@@ -114,6 +114,13 @@
       <button class="tab active" type="button">Discussions</button>
       <button id="friendsTabBtn" class="tab" type="button">Amis</button>
     </nav>
+    <section id="storiesSection" aria-label="Stories">
+      <div id="storiesRow"></div>
+      <p id="storiesStatus" class="hint"></p>
+      <input id="storyInput" type="file"
+        accept="image/*,video/mp4,video/quicktime,.mp4,.mov"
+        class="hidden">
+    </section>
     <div id="emptyList" class="empty hidden">
       <p>Aucune discussion pour le moment.</p>
       <p>Touche <strong>Nouveau</strong> et rentre le pseudo @ ou le
@@ -129,6 +136,30 @@
       <button id="discussionsTabBtn" class="tab" type="button">Discussions</button>
       <button id="friendsTabActive" class="tab active" type="button">Amis</button>
     </nav>
+    <div class="card amis-menu-card">
+      <button id="menuFriendRequestsBtn" class="amis-menu-row" type="button">
+        <span>Demandes reçues</span>
+        <span id="menuFriendRequestsCount" class="count-circle hidden">0</span>
+      </button>
+      <button id="menuFriendsBtn" class="amis-menu-row" type="button">
+        <span>Amis</span>
+        <span id="menuFriendsCount" class="count-circle hidden">0</span>
+      </button>
+      <button id="menuMessageRequestsBtn" class="amis-menu-row" type="button"
+        aria-expanded="false">
+        <span>Demandes de message</span>
+        <span id="menuMessageRequestsCount" class="count-circle hidden">0</span>
+      </button>
+    </div>
+    <div class="card hidden" id="messageRequestsCard">
+      <h2 id="messageRequestsTitle">Demandes de message</h2>
+      <p class="hint">Personnes qui ne sont ni tes amis ni des
+      contacts déjà acceptés. 10 messages maximum par personne
+      avant acceptation. Accepter ouvre la discussion normale,
+      Ignorer supprime et met en silence 30 jours, Bloquer
+      empêche durablement messages, demandes d'ami et stories.</p>
+      <div id="messageRequests"></div>
+    </div>
     <div class="card">
       <h2>Rechercher un profil</h2>
       <label>@pseudo, nom ou numéro de téléphone
@@ -139,13 +170,19 @@
       <button id="friendSearchBtn" class="primary" type="button">Chercher</button>
       <div id="friendResults"></div>
     </div>
-    <div class="card">
+    <div class="card" id="friendRequestsCard">
       <h2 id="friendRequestsTitle">Demandes reçues</h2>
       <div id="friendRequests"></div>
     </div>
-    <div class="card">
+    <div class="card" id="friendListCard">
       <h2>Mes amis</h2>
       <div id="friendList"></div>
+    </div>
+    <div class="card hidden" id="blockedCard">
+      <h2>Personnes bloquées</h2>
+      <p class="hint">Elles ne peuvent plus t'envoyer de
+      messages, de demandes d'ami ni de stories visibles ici.</p>
+      <div id="blockedList"></div>
     </div>
     <div class="card hidden" id="friendOutgoingCard">
       <h2>Demandes envoyées</h2>
@@ -210,12 +247,15 @@
           maxlength="40" autocomplete="off">
       </label>
       <button id="saveNameBtn" class="primary" type="button">Enregistrer le nom</button>
-      <button id="avatarBtn" class="link" type="button">Choisir / changer la photo de profil</button>
+      <button id="avatarBtn" class="primary" type="button">Choisir une photo de profil</button>
       <input id="avatarInput" type="file" accept="image/*" class="hidden">
       <button id="removeAvatarBtn" class="link hidden" type="button">Supprimer la photo de profil</button>
-      <p class="hint">Ton nom et ta photo sont visibles par les
-      personnes qui connaissent ton pseudo. La photo est réduite en
-      petite vignette carrée avant l'envoi.</p>
+      <p class="hint">Photo de profil : touche le bouton pour la
+      mettre ou la changer, ou « Supprimer la photo de profil »
+      pour l'enlever. Ton nom et ta photo sont visibles par les
+      personnes qui connaissent ton pseudo (discussions, amis,
+      stories). La photo est réduite en petite vignette carrée
+      avant l'envoi.</p>
     </div>
     <div class="card" id="phoneCard">
       <h2>Mon numéro de téléphone</h2>
@@ -323,6 +363,19 @@
     <div class="card">
       <h2>À savoir</h2>
       <ul class="limits">
+        <li><strong>Stories</strong> : photo ou vidéo visible 24 h
+        par tes amis et contacts de discussions (appareils à jour
+        seulement), 5 actives maximum. Photo réduite à 1080 px /
+        720 Ko maximum. Vidéo MP4/MOV de 720 Ko et 30 secondes
+        maximum, sans transcodage : une vidéo d'iPhone normale est
+        presque toujours trop lourde, et un MOV peut ne pas se
+        lire sur Android.</li>
+        <li><strong>Demandes de message</strong> : un inconnu (ni
+        ami ni contact déjà accepté) ne crée pas de discussion.
+        Ses 10 premiers messages maximum attendent dans Amis &gt;
+        Demandes de message ; au-delà, ils sont jetés sans être
+        stockés. Accepter, Ignorer (silence 30 jours) ou Bloquer
+        (messages, demandes d'ami et stories empêchés).</li>
         <li>Texte, photos et messages vocaux, chiffrés de bout en bout.
         Photo réduite à 1024 px maximum (environ 200 Ko), vocal de
         60 secondes maximum.</li>
@@ -377,12 +430,30 @@
   <button id="photoOverlayClose" aria-label="Fermer">&#10005;</button>
 </div>
 
+<div id="storyOverlay" class="hidden" role="dialog" aria-label="Story">
+  <div id="storyHead">
+    <div id="storyAvatar" class="avatar avatar-small" aria-hidden="true"></div>
+    <div id="storyHeadText">
+      <div id="storyAuthor"></div>
+      <div id="storyExpiry"></div>
+    </div>
+    <button id="storyClose" type="button" aria-label="Fermer">&#10005;</button>
+  </div>
+  <div id="storyMedia"></div>
+  <p id="storyStatus"></p>
+  <div id="storyActions">
+    <button id="storyPrev" type="button">&#8592; Précédente</button>
+    <button id="storyDelete" type="button" class="hidden">Supprimer ma story</button>
+    <button id="storyNext" type="button">Suivante &#8594;</button>
+  </div>
+</div>
+
 <div id="contactOverlay" class="hidden" role="dialog" aria-label="Fiche contact">
   <div id="contactCard">
     <button id="contactClose" type="button" aria-label="Fermer">&#10005;</button>
     <div id="contactAvatar" class="avatar avatar-contact" aria-hidden="true"></div>
     <div id="contactName" title="Appuie 1 seconde pour personnaliser"></div>
-    <div id="contactPseudo" class="hint"></div>
+    <div id="contactSheetPseudo" class="hint"></div>
     <div id="contactOriginal" class="hint hidden"></div>
     <div id="contactPhone" class="hidden"></div>
     <p class="hint">Appuie 1 seconde sur le nom pour le personnaliser juste pour toi.</p>

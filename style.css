@@ -406,3 +406,103 @@ button.link {
   #contactCard { background: #211f26; color: #e6e0e9; }
   #contactClose { background: #2e3138; color: #e6e0e9; }
 }
+
+/* Stories (rangée Discussions + viewer plein écran) */
+#storiesSection { margin: 2px 0 10px; }
+#storiesRow {
+  display: flex; gap: 14px; overflow-x: auto; padding: 6px 2px 2px;
+  scrollbar-width: none;
+}
+#storiesRow::-webkit-scrollbar { display: none; }
+.story-tile {
+  flex: none; width: 72px; border: none; background: transparent;
+  color: inherit; cursor: pointer; padding: 0; text-align: center;
+  font: inherit;
+}
+.story-ring {
+  width: 64px; height: 64px; margin: 0 auto; border-radius: 50%;
+  padding: 3px; background: linear-gradient(45deg, #0b57d0, #7b1fa2, #d93025);
+  display: flex; align-items: center; justify-content: center;
+}
+.story-ring .avatar { width: 100%; height: 100%; border: 2px solid #f8fafd; }
+.story-add-ring {
+  background: #d3e3fd; color: #0b57d0; font-size: 30px; font-weight: 600;
+}
+.story-tile-label {
+  display: block; margin-top: 5px; font-size: 12px; line-height: 1.2;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#storiesStatus { margin: 4px 2px 0; min-height: 16px; }
+#storyOverlay {
+  position: fixed; inset: 0; z-index: 70; background: #000; color: #fff;
+  display: flex; flex-direction: column;
+}
+#storyHead {
+  display: flex; align-items: center; gap: 10px;
+  padding: calc(12px + env(safe-area-inset-top)) 14px 10px;
+}
+#storyHeadText { flex: 1; min-width: 0; }
+#storyAuthor { font-weight: 650; font-size: 17px; }
+#storyExpiry { font-size: 13px; opacity: .8; }
+#storyClose {
+  width: 42px; height: 42px; border-radius: 50%; border: none; flex: none;
+  background: rgba(255,255,255,.18); color: #fff; font-size: 18px; cursor: pointer;
+}
+#storyMedia {
+  flex: 1; display: flex; align-items: center; justify-content: center;
+  min-height: 0; padding: 0 8px;
+}
+#storyMedia img, #storyMedia video {
+  max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px;
+}
+#storyStatus { text-align: center; margin: 8px 16px 0; font-size: 14px; }
+#storyActions {
+  display: flex; gap: 10px; justify-content: space-between;
+  padding: 12px 14px calc(14px + env(safe-area-inset-bottom));
+}
+#storyActions button {
+  border: none; border-radius: 999px; padding: 11px 16px; cursor: pointer;
+  background: rgba(255,255,255,.18); color: #fff; font-size: 14px; font-weight: 600;
+}
+#storyActions button:disabled { opacity: .35; }
+#storyDelete { background: #d93025 !important; }
+
+/* Amis : lignes du haut + compteurs ronds, demandes de message */
+.amis-menu-card { padding: 8px 20px; }
+.amis-menu-row {
+  display: flex; align-items: center; width: 100%; gap: 10px;
+  border: none; border-top: 1px solid #e3e8f2; background: transparent;
+  color: inherit; font: inherit; font-size: 17px; font-weight: 600;
+  padding: 15px 0; cursor: pointer; text-align: left;
+}
+.amis-menu-row:first-child { border-top: none; }
+.amis-menu-row span:first-child { flex: 1; }
+.count-circle {
+  flex: none; min-width: 26px; height: 26px; padding: 0 7px;
+  border-radius: 999px; background: #0b57d0; color: #fff;
+  display: inline-flex; align-items: center; justify-content: center;
+  font-size: 14px; font-weight: 700;
+}
+.msg-request {
+  border-top: 1px solid #e3e8f2; padding: 14px 0;
+}
+.msg-request:first-child { border-top: none; }
+.msg-request-head { display: flex; align-items: center; gap: 12px; }
+.msg-request-msgs { margin: 10px 0 4px 64px; display: flex; flex-direction: column; gap: 5px; }
+.msg-request-bubble {
+  align-self: flex-start; max-width: 92%; background: #e9eef6; color: #1f1f1f;
+  border-radius: 16px; border-bottom-left-radius: 5px;
+  padding: 8px 12px; font-size: 15px; line-height: 1.35;
+  white-space: pre-wrap; word-break: break-word;
+}
+.msg-request-bubble img {
+  display: block; max-width: 220px; max-height: 220px;
+  border-radius: 10px; cursor: pointer;
+}
+.msg-request-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 0 64px; }
+.msg-request-actions .friend-btn.danger { background: #fce8e6; color: #b3261e; }
+@media (prefers-color-scheme: dark) {
+  .story-ring .avatar { border-color: #131314; }
+  .amis-menu-row, .msg-request { border-color: #2a2b2e; }
+  .msg-request-bubble { background: #2a2b2e; color: #e3e3e3; }
+}
