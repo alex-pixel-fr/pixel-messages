@@ -1547,7 +1547,24 @@ var devices = devicesFromEntry(entry);
 
     // ---------- Stockage local ----------
     function loadConvs() { return loadJson('pm_convs', []); }
+    function deleteConversation(pseudo) {
+      var convs = loadConvs().filter(function (c) {
+        return c.pseudo !== pseudo;
+      });
+      saveJson('pm_convs', convs);
+      if (storage.remove) storage.remove('pm_thread_' + pseudo); else storage.set('pm_thread_' + pseudo, '[]');
+      var deleted = loadJson('pm_deleted_convs', {});
+      deleted[pseudo] = Date.now();
+      saveJson('pm_deleted_convs', deleted);
+    }
     function touchConv(pseudo, lastBody, date, unreadDelta, resetUnread) {
+      var deleted = loadJson('pm_deleted_convs', {});
+      var deletedAt = deleted[pseudo] || 0;
+      if (deletedAt) {
+        if (!date || date <= deletedAt) return;
+        delete deleted[pseudo];
+        saveJson('pm_deleted_convs', deleted);
+      }
       var convs = loadConvs();
       var found = null;
       for (var i = 0; i < convs.length; i++) {
@@ -1826,6 +1843,7 @@ var devices = devicesFromEntry(entry);
         } else if (type === 'friend_accept') {
           friendSection(state, 'friends')[peer] =
             { date: date, name: name };
+          delete friendSection(state, 'removed')[peer];
           delete friendSection(state, 'incoming')[peer];
           delete friendSection(state, 'outgoing')[peer];
           changed = true;
@@ -1836,6 +1854,10 @@ var devices = devicesFromEntry(entry);
         } else if (type === 'friend_cancel') {
           if (friendSection(state, 'outgoing')[peer]) changed = true;
           delete friendSection(state, 'outgoing')[peer];
+        } else if (type === 'friend_remove') {
+          if (friendSection(state, 'friends')[peer]) changed = true;
+          delete friendSection(state, 'friends')[peer];
+          friendSection(state, 'removed')[peer] = date;
         }
         if (changed) saveFriendsState(state);
         return changed;
@@ -2615,7 +2637,17 @@ var devices = devicesFromEntry(entry);
         outgoing.name || '');
     }
 
-        async function fetchFriendRequests() {
+        async function removeFriend(pseudo) {
+      var state = friendsState();
+      var old = friendSection(state, 'friends')[pseudo] || {};
+      await sendFriendEnvelope(pseudo, 'friend_remove');
+      state = friendsState();
+      delete friendSection(state, 'friends')[pseudo];
+      friendSection(state, 'removed')[pseudo] = Date.now();
+      saveFriendsState(state);
+      await sendFriendSync('friend_remove', pseudo, old.name || '');
+    }
+    async function fetchFriendRequests() {
       var me = myPseudo();
       if (!me) return false;
       await assertOwnIdentityCurrent();
@@ -2707,6 +2739,12 @@ var devices = devicesFromEntry(entry);
                 delete friendSection(state, 'incoming')[from];
                 changed = true;
               }
+            } else if (plain.type === 'friend_remove') {
+              if (friendSection(state, 'friends')[from]) {
+                delete friendSection(state, 'friends')[from];
+                changed = true;
+              }
+              friendSection(state, 'removed')[from] = date;
             }
             // Enveloppe traitée (ma copie) : purgée de la boîte.
           }
@@ -2776,6 +2814,8 @@ var devices = devicesFromEntry(entry);
       sendFriendRequest: sendFriendRequest,
       respondFriendRequest: respondFriendRequest,
       cancelFriendRequest: cancelFriendRequest,
+      removeFriend: removeFriend,
+      deleteConversation: deleteConversation,
       fetchFriendRequests: fetchFriendRequests,
       drainNewFriendPrompts: drainNewFriendPrompts,
       linkPhone: linkPhone,

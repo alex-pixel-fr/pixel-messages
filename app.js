@@ -154,9 +154,14 @@
       : (phone ? 'Mettre à jour mon numéro' : 'Lier mon numéro');
     $('unlinkPhoneBtn').classList.toggle('hidden',
       !phone || isPhoneAccount || !me);
+    var shareable = isPhoneAccount ? me : phone;
+    $('sharePhoneBtn').classList.toggle('hidden', !shareable);
+    $('copyPhoneBtn').classList.toggle('hidden', !shareable);
     $('phoneCard').classList.toggle('hidden', !me);
   }
   function show(view) {
+    if (view !== 'chat' && document.activeElement
+        && document.activeElement.blur) document.activeElement.blur();
     currentView = view;
     ['Onboarding', 'List', 'Friends', 'New', 'Chat', 'Info'].forEach(function (v) {
       $('view' + v).classList.toggle('hidden', v.toLowerCase() !== view);
@@ -165,6 +170,9 @@
     $('backBtn').classList.toggle('hidden', !back);
     // Engrenage Paramètres à l'accueil (liste des discussions).
     $('settingsBtn').classList.toggle('hidden', view !== 'list' && view !== 'friends');
+    $('callBtn').classList.toggle('hidden', view !== 'chat');
+    $('infoBtn').classList.toggle('hidden', view !== 'chat');
+    $('notifBellBtn').classList.toggle('hidden', view === 'chat');
     if (view === 'info') {
       var hasId = client.hasIdentity();
       ['changePseudoCard', 'changeCodeCard', 'logoutCard', 'phoneCard']
@@ -230,11 +238,25 @@
         + (c.unread > 0
           ? '<span class="unread">' + c.unread + '</span>'
           : '<span class="badge-wifi">Wi-Fi</span>')
+        + '<button class="conv-delete" type="button" aria-label="Supprimer la discussion" title="Supprimer la discussion">\u00d7</button>'
         + '</div></li>';
     }).join('');
     Array.prototype.forEach.call($('convList').children, function (li) {
       li.addEventListener('click', function () {
         openChat(li.getAttribute('data-pseudo'));
+      });
+      var del = li.querySelector('.conv-delete');
+      if (del) del.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        var pseudo = li.getAttribute('data-pseudo');
+        if (window.confirm('Supprimer la discussion avec '
+            + displayId(pseudo) + ' ? Elle disparaîtra de la liste '
+            + 'et son historique local sera supprimé sur cet appareil. '
+            + 'Un nouveau message la fera réapparaître.')) {
+          client.deleteConversation(pseudo);
+          renderList();
+          toast('Discussion supprimée.');
+        }
       });
     });
     updateBadge();
@@ -284,7 +306,9 @@
         + ' data-pseudo="' + esc(f.pseudo) + '">Refuser</button>';
     } else if (f.state === 'friend') {
       actions = '<button class="friend-btn" data-friend-action="chat"'
-        + ' data-pseudo="' + esc(f.pseudo) + '">Discuter</button>';
+        + ' data-pseudo="' + esc(f.pseudo) + '">Discuter</button>'
+        + '<button class="friend-btn secondary" data-friend-action="remove"'
+        + ' data-pseudo="' + esc(f.pseudo) + '">Supprimer</button>';
     } else if (f.state === 'outgoing') {
       actions = '<span class="hint">En attente</span>'
         + '<button class="friend-btn secondary" '
@@ -317,6 +341,11 @@
             } else if (action === 'refuse') {
               await client.respondFriendRequest(pseudo, false);
               toast('Demande de ' + displayId(pseudo) + ' refusée.');
+            } else if (action === 'remove') {
+              if (!window.confirm('Supprimer ' + displayId(pseudo)
+                  + ' de tes amis ? Vous pourrez vous rajouter plus tard.')) return;
+              await client.removeFriend(pseudo);
+              toast(displayId(pseudo) + ' supprimé de tes amis.');
             } else if (action === 'cancel') {
               await client.cancelFriendRequest(pseudo);
               toast('Demande à ' + displayId(pseudo) + ' annulée.');
@@ -739,8 +768,14 @@
     if (m.delivered) return 'Reçu';
     return 'Envoyé';
   }
+  var forceChatBottom = false;
   function renderChat() {
     if (!openPseudo) return;
+    var doc = document.documentElement;
+    var wasNearBottom = window.innerHeight + window.scrollY
+      >= Math.max(doc.scrollHeight, document.body.scrollHeight) - 160;
+    var restoreY = window.scrollY;
+    if (forceChatBottom) { wasNearBottom = true; forceChatBottom = false; }
     var msgs = client.loadThread(openPseudo);
     var lastMineId = null;
     msgs.forEach(function (m) { if (m.mine) lastMineId = m.id; });
@@ -765,7 +800,14 @@
           $('photoOverlay').classList.remove('hidden');
         });
       });
-    window.scrollTo(0, document.body.scrollHeight);
+    // Stable : bas seulement si on y etait deja, sinon position
+    // de lecture conservee. Jamais d'animation de scroll.
+    if (wasNearBottom) {
+      window.scrollTo(0, Math.max(doc.scrollHeight,
+        document.body.scrollHeight));
+    } else {
+      window.scrollTo(0, restoreY);
+    }
   }
 
   // ---------- Notifications locales + badge ----------
@@ -1214,6 +1256,7 @@
     client.touchConv(pseudo, null, 0, 0, true);
     updateBadge();
     show('chat');
+    forceChatBottom = true;
     renderChat();
     // Profil du contact (nom/photo/feat) en arrière-plan, throttlé.
     client.refreshContactProfile(pseudo, false).then(function () {
@@ -1524,6 +1567,7 @@
     }
     var id = newId();
     var date = Date.now();
+    forceChatBottom = true;
     client.addLocalMessage(openPseudo, id, text, date, true, true);
     client.touchConv(openPseudo, text, date, 0, true);
 $('composerText').value = '';
@@ -1563,6 +1607,7 @@ client.markSent(openPseudo, id);
     var id = newId();
     var date = Date.now();
     var pseudo = openPseudo;
+    forceChatBottom = true;
     client.addLocalMedia(pseudo, id, kind,
       PM.mediaDataUrl(kind, bytes), dur, date, true, true);
     client.touchConv(pseudo, PM.mediaPreview(kind), date, 0, true);
@@ -2033,8 +2078,35 @@ client.markSent(openPseudo, id);
     show('info');
   }
   $('infoBtn').addEventListener('click', openSettings);
+  $('callBtn').addEventListener('click', function () {
+    toast('Appel audio en direct impossible sans serveur d\'appel. '
+      + 'Envoie un message vocal avec le micro.', 6000);
+  });
   $('settingsBtn').addEventListener('click', openSettings);
   $('linkPhoneBtn').addEventListener('click', doLinkPhone);
+  $('sharePhoneBtn').addEventListener('click', async function () {
+    var me = client.myPseudo() || '';
+    var phone = PM.isPhoneId(me) ? me : client.myPhone();
+    if (!phone) return;
+    var text = 'Écris-moi sur Pixel Messages avec mon numéro : '
+      + PM.formatPhone(phone);
+    try {
+      if (navigator.share) await navigator.share({ text: text });
+      else if (navigator.clipboard) {
+        await navigator.clipboard.writeText(text);
+        toast('Numéro copié, tu peux le coller où tu veux.');
+      } else toast(text, 8000);
+    } catch (e) { if (!e || e.name !== 'AbortError') toast(text, 8000); }
+  });
+  $('copyPhoneBtn').addEventListener('click', async function () {
+    var me = client.myPseudo() || '';
+    var phone = PM.isPhoneId(me) ? me : client.myPhone();
+    if (!phone) return;
+    try {
+      await navigator.clipboard.writeText(PM.formatPhone(phone));
+      toast('Numéro copié : ' + PM.formatPhone(phone));
+    } catch (e) { toast(PM.formatPhone(phone), 8000); }
+  });
   $('unlinkPhoneBtn').addEventListener('click', doUnlinkPhone);
   $('changePseudoBtn').addEventListener('click', doChangePseudo);
   $('changeCodeBtn').addEventListener('click', doChangeCode);

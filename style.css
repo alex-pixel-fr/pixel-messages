@@ -26,7 +26,10 @@ body {
   width: 40px; height: 40px; border-radius: 50%; border: none;
   background: transparent; font-size: 20px; color: #0b57d0; cursor: pointer;
 }
-#infoBtn { border: 2px solid #0b57d0; font-weight: 700; font-size: 16px; }
+.round-action { background:#d3e3fd; flex:none; display:flex; align-items:center; justify-content:center; }
+.round-action svg { width:22px; height:22px; fill:#0b57d0; }
+#infoBtn { font-weight:700; font-size:19px; font-family:Georgia,serif; }
+.conv-delete { display:block; margin:4px 0 0 auto; width:28px; height:28px; border:none; border-radius:50%; background:#e9eef6; color:#5f6368; font-size:18px; line-height:1; cursor:pointer; }
 #notifBellBtn { position: relative; font-size: 19px; }
 #notifBellBtn.needs-attention::after {
   content: ""; position: absolute; top: 5px; right: 5px;
