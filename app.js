@@ -1034,7 +1034,6 @@
   }
   var keyChangeDeclined = {};
   var identityStaleWarned = false;
-  var unreadableWarned = {};
   function warnIdentityStale(e) {
     if (e && e.identityStale && !identityStaleWarned) {
       identityStaleWarned = true;
@@ -1044,16 +1043,7 @@
     return false;
   }
   function warnUnreadable() {
-    var list = client.drainUnreadablePrompts
-      ? client.drainUnreadablePrompts() : [];
-    list.forEach(function (pseudo) {
-      if (unreadableWarned[pseudo]) return;
-      unreadableWarned[pseudo] = true;
-      toast('Un message de ' + displayId(pseudo) + ' est illisible et '
-        + 'gardé en attente (il s\'est sûrement reconnecté sur '
-        + 'un autre appareil). Demande-lui de se reconnecter '
-        + 'sur son téléphone puis de renvoyer.');
-    });
+    if (client.drainUnreadablePrompts) client.drainUnreadablePrompts();
   }
   async function receiveInner(showErrors) {
     var before = {};
