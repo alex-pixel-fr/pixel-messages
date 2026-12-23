@@ -435,20 +435,25 @@
 </div>
 
 <div id="storyOverlay" class="hidden" role="dialog" aria-label="Story">
+  <div id="storyMedia"></div>
+  <button id="storyPrev" type="button" class="story-zone story-zone-left" aria-label="Story précédente"></button>
+  <button id="storyNext" type="button" class="story-zone story-zone-right" aria-label="Story suivante"></button>
   <div id="storyHead">
     <div id="storyAvatar" class="avatar avatar-small" aria-hidden="true"></div>
-    <div id="storyHeadText">
-      <div id="storyAuthor"></div>
-      <div id="storyExpiry"></div>
-    </div>
+    <div id="storyAuthor"></div>
     <button id="storyClose" type="button" aria-label="Fermer">&#10005;</button>
   </div>
-  <div id="storyMedia"></div>
   <p id="storyStatus"></p>
-  <div id="storyActions">
-    <button id="storyPrev" type="button">&#8592; Précédente</button>
-    <button id="storyDelete" type="button" class="hidden">Supprimer ma story</button>
-    <button id="storyNext" type="button">Suivante &#8594;</button>
+  <div id="storyActions" class="hidden">
+    <button id="storyViewers" type="button">Spectateurs…</button>
+    <button id="storyDelete" type="button">Supprimer</button>
+  </div>
+  <div id="storyViewersOverlay" class="hidden" role="dialog" aria-label="Spectateurs">
+    <div id="storyViewersCard">
+      <div id="storyViewersTitle">Spectateurs</div>
+      <div id="storyViewersList"></div>
+      <button id="storyViewersClose" type="button">OK</button>
+    </div>
   </div>
 </div>
 

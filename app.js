@@ -242,7 +242,11 @@
         ? displayId(c.pseudo) + ' → ' + displayId(alias)
         : displayId(c.pseudo);
       return '<li data-pseudo="' + esc(c.pseudo) + '">'
-        + avatarHtml(c.pseudo)
+        + (hasActiveStory(c.pseudo)
+          ? '<span class="conv-story-ring" data-story-owner="'
+            + esc(c.pseudo) + '" title="Voir la story">'
+            + avatarHtml(c.pseudo) + '</span>'
+          : avatarHtml(c.pseudo))
         + '<div class="conv-main"><div class="conv-name">'
         + (name
           ? esc(name) + ' <span class="conv-pseudo">'
@@ -260,6 +264,11 @@
     Array.prototype.forEach.call($('convList').children, function (li) {
       li.addEventListener('click', function () {
         openChat(li.getAttribute('data-pseudo'));
+      });
+      var ring = li.querySelector('.conv-story-ring');
+      if (ring) ring.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        openStoryViewer(ring.getAttribute('data-story-owner'));
       });
       var del = li.querySelector('.conv-delete');
       if (del) del.addEventListener('click', function (ev) {
@@ -321,11 +330,22 @@
   var storiesLoaded = false;
   var lastStoriesFetchAt = 0;
   var storyPublishing = false;
-  var storyViewer = null; // {group, index, url}
+  var storyViewer = null; // {group, index, url, views}
+  var lastStoriesSignature = '';
   function storyAuthorLabel(owner) {
-    if (owner === client.myPseudo()) return 'Moi';
+    if (owner === client.myPseudo()) {
+      return client.myProfile().name || displayId(owner);
+    }
     return contactName(owner) || displayId(owner);
   }
+  function storyGroupFor(owner) {
+    var found = null;
+    storyGroups.forEach(function (g) {
+      if (g.owner === owner) found = g;
+    });
+    return found;
+  }
+  function hasActiveStory(owner) { return !!storyGroupFor(owner); }
   function renderStories() {
     var row = $('storiesRow');
     if (!row) return;
@@ -334,11 +354,20 @@
     var myInner = myProfile.avatar
       ? '<img src="data:image/jpeg;base64,' + esc(myProfile.avatar) + '" alt="">'
       : esc((myProfile.name || me || '?').charAt(0));
+    var myGroup = me ? storyGroupFor(me) : null;
     var html = '<button class="story-tile" type="button" id="storyAddBtn"'
       + (storyPublishing ? ' disabled' : '') + '>'
-      + '<span class="story-ring story-add-ring">+</span>'
-      + '<span class="story-tile-label">Ajouter</span></button>';
+      + '<span class="story-add-wrap">'
+      + (myGroup
+        ? '<span class="story-ring mine-ring"><span class="avatar">'
+          + myInner + '</span></span>'
+        : '<span class="story-ring story-add-ring">'
+          + '<span class="avatar">' + myInner + '</span></span>')
+      + '<span class="story-add-plus" id="storyAddPlus">+</span></span>'
+      + '<span class="story-tile-label">'
+      + (myGroup ? 'Ma story' : 'Ajouter') + '</span></button>';
     storyGroups.forEach(function (g) {
+      if (g.mine) return; // deja la cellule Ajouter/Ma story
       var inner;
       if (g.mine) {
         inner = myInner;
@@ -377,6 +406,14 @@
     var addBtn = $('storyAddBtn');
     if (addBtn) addBtn.addEventListener('click', function () {
       if (!client.hasIdentity()) return toast('Crée d\'abord ton compte.');
+      var mine = storyGroupFor(client.myPseudo());
+      if (mine) openStoryViewer(mine.owner);
+      else $('storyInput').click();
+    });
+    var addPlus = $('storyAddPlus');
+    if (addPlus) addPlus.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      if (!client.hasIdentity()) return toast('Crée d\'abord ton compte.');
       $('storyInput').click();
     });
     Array.prototype.forEach.call(
@@ -402,7 +439,15 @@
       storiesError = e.message;
     } finally {
       storiesLoading = false;
+      var sig = storyGroups.map(function (g) {
+        return g.owner + ':' + g.items.map(function (i) {
+          return i.id;
+        }).join(',');
+      }).join(';');
+      var changed = sig !== lastStoriesSignature;
+      lastStoriesSignature = sig;
       renderStories();
+      if (changed && currentView === 'list') renderList();
     }
   }
   function fmtStoryExpiry(exp) {
@@ -419,6 +464,7 @@
     }
     storyViewer = null;
     $('storyMedia').innerHTML = '';
+    $('storyViewersOverlay').classList.add('hidden');
     $('storyOverlay').classList.add('hidden');
   }
   async function showStoryItem() {
@@ -433,14 +479,26 @@
       group.owner,
       group.mine ? client.myProfile().avatar
         : client.contactProfile(group.owner).avatar);
-    $('storyAuthor').textContent = storyAuthorLabel(group.owner)
-      + (group.items.length > 1
-        ? ' · ' + (storyViewer.index + 1) + '/' + group.items.length : '');
-    $('storyExpiry').textContent = fmtStoryExpiry(item.exp)
-      + ' · ' + fmtTime(item.date);
-    $('storyDelete').classList.toggle('hidden', !group.mine);
+    $('storyAuthor').textContent = storyAuthorLabel(group.owner);
+    $('storyActions').classList.toggle('hidden', !group.mine);
     $('storyPrev').disabled = storyViewer.index <= 0;
     $('storyNext').disabled = storyViewer.index >= group.items.length - 1;
+    storyViewer.views = null;
+    if (group.mine) {
+      $('storyViewers').textContent = 'Spectateurs…';
+      var viewsRef = storyViewer;
+      client.fetchStoryViews(item).then(function (views) {
+        if (storyViewer !== viewsRef) return;
+        storyViewer.views = views;
+        $('storyViewers').textContent = views.length
+          + (views.length > 1 ? ' spectateurs' : ' spectateur');
+      }).catch(function () {
+        if (storyViewer === viewsRef) {
+          storyViewer.views = [];
+          $('storyViewers').textContent = '0 spectateur';
+        }
+      });
+    }
     $('storyStatus').textContent = 'Chargement…';
     var viewerRef = storyViewer;
     try {
@@ -454,7 +512,7 @@
       var blob = new Blob([fetched.data], { type: fetched.mime });
       storyViewer.url = URL.createObjectURL(blob);
       $('storyMedia').innerHTML = fetched.kind === 'video'
-        ? '<video controls autoplay playsinline src="'
+        ? '<video autoplay loop playsinline src="'
           + storyViewer.url + '"></video>'
         : '<img alt="Story" src="' + storyViewer.url + '">';
       $('storyStatus').textContent = '';
@@ -2623,6 +2681,27 @@ client.markSent(openPseudo, id);
     doStoryChosen(file);
   });
   $('storyClose').addEventListener('click', closeStoryViewer);
+  $('storyViewers').addEventListener('click', function () {
+    var views = (storyViewer && storyViewer.views) || [];
+    $('storyViewersTitle').textContent = views.length
+      + (views.length > 1 ? ' spectateurs' : ' spectateur');
+    $('storyViewersList').innerHTML = views.length
+      ? views.map(function (v) {
+          var label = contactName(v.viewer) || displayId(v.viewer);
+          return '<div class="story-viewer-row">'
+            + '<div class="story-viewer-name">' + esc(label) + '</div>'
+            + '<div class="story-viewer-sub">'
+            + esc(displayId(v.viewer)) + ' · '
+            + esc(fmtDate(v.date)) + ' ' + esc(fmtTime(v.date))
+            + '</div></div>';
+        }).join('')
+      : '<div class="story-viewer-row">Personne n\'a encore vu '
+        + 'cette story.</div>';
+    $('storyViewersOverlay').classList.remove('hidden');
+  });
+  $('storyViewersClose').addEventListener('click', function () {
+    $('storyViewersOverlay').classList.add('hidden');
+  });
   $('storyPrev').addEventListener('click', function () {
     if (storyViewer && storyViewer.index > 0) {
       storyViewer.index--;

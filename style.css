@@ -429,12 +429,15 @@ button.link {
 }
 .story-ring {
   width: 64px; height: 64px; margin: 0 auto; border-radius: 50%;
-  padding: 3px; background: linear-gradient(45deg, #0b57d0, #7b1fa2, #d93025);
+  padding: 3px; background: #1a73e8;
   display: flex; align-items: center; justify-content: center;
 }
 .story-ring .avatar { width: 100%; height: 100%; border: 2px solid #f8fafd; }
 .story-add-ring {
-  background: #d3e3fd; color: #0b57d0; font-size: 30px; font-weight: 600;
+  background: transparent; padding: 0;
+}
+.story-ring.mine-ring {
+  background: linear-gradient(45deg, #1a73e8, #e91e63);
 }
 .story-tile-label {
   display: block; margin-top: 5px; font-size: 12px; line-height: 1.2;
@@ -443,37 +446,97 @@ button.link {
 #storiesStatus { margin: 4px 2px 0; min-height: 16px; }
 #storyOverlay {
   position: fixed; inset: 0; z-index: 70; background: #000; color: #fff;
-  display: flex; flex-direction: column;
-}
-#storyHead {
-  display: flex; align-items: center; gap: 10px;
-  padding: calc(12px + env(safe-area-inset-top)) 14px 10px;
-}
-#storyHeadText { flex: 1; min-width: 0; }
-#storyAuthor { font-weight: 650; font-size: 17px; }
-#storyExpiry { font-size: 13px; opacity: .8; }
-#storyClose {
-  width: 42px; height: 42px; border-radius: 50%; border: none; flex: none;
-  background: rgba(255,255,255,.18); color: #fff; font-size: 18px; cursor: pointer;
 }
 #storyMedia {
-  flex: 1; display: flex; align-items: center; justify-content: center;
-  min-height: 0; padding: 0 8px;
+  position: absolute; inset: 0; display: flex;
+  align-items: center; justify-content: center;
 }
 #storyMedia img, #storyMedia video {
-  max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px;
+  width: 100%; height: 100%; object-fit: contain; display: block;
 }
-#storyStatus { text-align: center; margin: 8px 16px 0; font-size: 14px; }
+.story-zone {
+  position: absolute; top: 110px; bottom: 110px; width: 90px;
+  border: none; background: transparent; cursor: pointer; z-index: 2;
+}
+.story-zone-left { left: 0; }
+.story-zone-right { right: 0; }
+.story-zone:disabled { display: none; }
+#storyHead {
+  position: absolute; top: 0; left: 0; right: 0; z-index: 3;
+  display: flex; align-items: center; gap: 10px;
+  padding: calc(12px + env(safe-area-inset-top)) 14px 10px;
+  background: linear-gradient(rgba(0,0,0,.55), transparent);
+}
+#storyAuthor {
+  flex: 1; min-width: 0; font-weight: 650; font-size: 17px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  text-shadow: 0 1px 4px #000;
+}
+#storyClose {
+  width: 48px; height: 48px; border: none; flex: none;
+  background: transparent; color: #fff; font-size: 30px;
+  cursor: pointer; text-shadow: 0 1px 4px #000;
+}
+#storyStatus {
+  position: absolute; left: 16px; right: 16px; bottom: 84px;
+  z-index: 3; text-align: center; margin: 0; font-size: 14px;
+  text-shadow: 0 1px 4px #000;
+}
 #storyActions {
-  display: flex; gap: 10px; justify-content: space-between;
-  padding: 12px 14px calc(14px + env(safe-area-inset-bottom));
+  position: absolute; left: 0; right: 0; bottom: 0; z-index: 3;
+  display: flex; justify-content: space-between; align-items: center;
+  padding: 12px 14px calc(18px + env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, rgba(0,0,0,.55));
 }
-#storyActions button {
-  border: none; border-radius: 999px; padding: 11px 16px; cursor: pointer;
-  background: rgba(255,255,255,.18); color: #fff; font-size: 14px; font-weight: 600;
+#storyActions.hidden { display: none; }
+#storyViewers {
+  border: none; background: transparent; color: #fff;
+  font-size: 16px; font-weight: 700; cursor: pointer;
+  padding: 10px 6px; text-shadow: 0 1px 4px #000;
 }
-#storyActions button:disabled { opacity: .35; }
-#storyDelete { background: #d93025 !important; }
+#storyDelete {
+  border: none; border-radius: 999px; padding: 11px 18px;
+  cursor: pointer; background: #b3261e; color: #fff;
+  font-size: 15px; font-weight: 700;
+}
+#storyViewersOverlay {
+  position: absolute; inset: 0; z-index: 4;
+  background: rgba(0,0,0,.55); display: flex;
+  align-items: center; justify-content: center; padding: 20px;
+}
+#storyViewersOverlay.hidden { display: none; }
+#storyViewersCard {
+  background: #fff; color: #1f1f1f; border-radius: 24px;
+  padding: 20px; width: 100%; max-width: 360px;
+  max-height: 70vh; overflow-y: auto;
+}
+#storyViewersTitle { font-size: 19px; font-weight: 700; margin-bottom: 12px; }
+.story-viewer-row { padding: 9px 0; border-top: 1px solid #e3e8f2; }
+.story-viewer-row:first-child { border-top: none; }
+.story-viewer-name { font-size: 16px; font-weight: 600; }
+.story-viewer-sub { font-size: 13px; opacity: .65; }
+#storyViewersClose {
+  width: 100%; margin-top: 14px; border: none; border-radius: 999px;
+  padding: 12px; background: #0b57d0; color: #fff;
+  font-size: 15px; font-weight: 700; cursor: pointer;
+}
+/* Anneau bleu story autour de la photo dans les discussions */
+.conv-story-ring {
+  flex: none; width: 52px; height: 52px; border-radius: 50%;
+  padding: 3px; background: #1a73e8; cursor: pointer;
+  display: flex; align-items: center; justify-content: center;
+  box-sizing: border-box;
+}
+.conv-story-ring .avatar { width: 100%; height: 100%; }
+.story-add-wrap { position: relative; display: block; width: 64px; height: 64px; margin: 0 auto; }
+.story-add-wrap .story-ring { width: 64px; height: 64px; box-sizing: border-box; }
+.story-add-wrap .story-ring .avatar { width: 100%; height: 100%; }
+.story-add-plus {
+  position: absolute; right: 0; bottom: 0; width: 22px; height: 22px;
+  border-radius: 50%; background: #1a73e8; color: #fff;
+  font-size: 16px; font-weight: 700; line-height: 22px;
+  border: 2px solid #f8fafd; box-sizing: border-box;
+}
 
 /* Amis : lignes du haut + compteurs ronds, demandes de message */
 .amis-menu-card { padding: 8px 20px; }

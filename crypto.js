@@ -697,6 +697,13 @@
           return u.p || u.pseudo || u.id || JSON.stringify(u); });
         else if (key.indexOf('dir/') === 0) {
           if ((b.movedTo || b.aliasTo) && !a.movedTo && !a.aliasTo) return legacy;
+          // Creation faite pendant que l'ancien serveur etait
+          // sature (Cloudflare seul, jamais ecrit sur Mantle) :
+          // si un vrai compte ancien reapparait, il reprend le
+          // dessus, la creation provisoire ne l'ecrase jamais.
+          if (a.createdDuringMigration && b.hash
+              && (!b.created || !a.created || b.created < a.created
+                || (a.test && !b.test))) return legacy;
           ['name','avatar','phone','phoneHash','phoneShow','salt','hash','iter','created','pub','test','testExpiresAt','movedFrom'].forEach(function (f) {
             if (a[f] == null && b[f] != null) a[f] = b[f];
           });
@@ -1304,7 +1311,18 @@ var missing = old.some(function (fp) {
       var idErr = validateIdentifier(pseudo);
       if (idErr) throw WifiError(idErr);
       var showPhone = !!(options && options.showPhone);
-      var existing = await getJson('dir/' + pseudo);
+      var existing = null, migrationUnknown = false;
+      try {
+        existing = await getJson('dir/' + pseudo);
+      } catch (e) {
+        if (!e.migrationUnknown) throw e;
+        // Cloudflare dit 404, ancien serveur sature : creation
+        // possible sur Cloudflare seul, sans jamais ecrire sur
+        // l'ancien serveur. Un compte connu sur Cloudflare
+        // reste une collision franche.
+        migrationUnknown = true;
+        existing = await getPrimaryJson('dir/' + pseudo);
+      }
       if (existing != null && !existing.removed) {
         if (existing.movedTo) {
           throw WifiError('Le pseudo @' + pseudo + ' est l\'ancien pseudo de @'
@@ -1335,14 +1353,24 @@ var missing = old.some(function (fp) {
         entry.phoneShow = showPhone;
         if (showPhone) entry.phone = pseudo;
       }
+      if (migrationUnknown) entry.createdDuringMigration = true;
       var devices = [myDevice(pair.pub)];
       putDevices(entry, devices);
-      await putJson('dir/' + pseudo, entry);
-      var check = await getJson('dir/' + pseudo);
+      if (migrationUnknown) await putPrimaryJson('dir/' + pseudo, entry);
+      else await putJson('dir/' + pseudo, entry);
+      var check = migrationUnknown
+        ? await getPrimaryJson('dir/' + pseudo)
+        : await getJson('dir/' + pseudo);
       if (check == null || check.pub !== pair.pub) {
         throw WifiError('Le pseudo @' + pseudo + ' vient d\'être pris par quelqu\'un d\'autre. Choisis-en un autre.');
       }
-      try { await putJson('inbox/' + pseudo, { v: 1, msgs: [] }); } catch (e) {}
+      try {
+        if (migrationUnknown) {
+          await putPrimaryJson('inbox/' + pseudo, { v: 1, msgs: [] });
+        } else {
+          await putJson('inbox/' + pseudo, { v: 1, msgs: [] });
+        }
+      } catch (e) {}
       clearKey('pm_old_pseudo');
       clearKey('pm_old_pseudos');
       saveIdentity(pseudo, pair);
@@ -3634,6 +3662,7 @@ async function cleanupMyExpiredStories() {
     await putJson('stories/' + me, { v: 1, items: active });
     for (var i = 0; i < expired.length; i++) {
       await deleteStoryChunks(me, expired[i]);
+      await deleteStoryViews(me, expired[i].id);
     }
   }
   return active;
@@ -3947,9 +3976,76 @@ async function fetchStory(itemOrOwner, maybeId, onProgress) {
   if (data.length !== Number(item.bytes)) {
     throw WifiError('Taille de story incohérente.');
   }
+  await recordStoryView({ owner: owner, id: item.id,
+    exp: Number(item.exp) });
   return { owner: owner, mine: owner === me, id: item.id,
     kind: item.kind, mime: item.mime, date: Number(item.date),
     exp: Number(item.exp), dur: Number(item.dur || 0), data: data };
+}
+
+// Vues de story (3.13) : storyviews/<owner>/<id>
+// {v:1, owner, id, exp, views:[{viewer,date}]}, un spectateur
+// par pseudo, fusion avec relecture. Le pseudo du spectateur
+// est deja dans les cles de la story (audience).
+function storyViewsKey(owner, id) {
+  return 'storyviews/' + owner + '/' + id;
+}
+async function deleteStoryViews(owner, id) {
+  try { await request('DELETE', storyViewsKey(owner, id), null); }
+  catch (e) { /* nettoyage best effort */ }
+}
+async function recordStoryView(item) {
+  try {
+    var me = myPseudo();
+    if (!me || !item || !item.owner || item.owner === me) return;
+    var marker = 'pm_story_viewed_' + item.owner + '_' + item.id;
+    if (storage.get(marker)) return;
+    for (var attempt = 0; attempt < 3; attempt++) {
+      var index = await getJson(storyViewsKey(item.owner, item.id));
+      var views = (index && Array.isArray(index.views))
+        ? index.views : [];
+      var merged = [], seen = {}, present = false;
+      views.forEach(function (v) {
+        if (!v || !v.viewer || !(Number(v.date) > 0)
+            || v.viewer === item.owner || seen[v.viewer]
+            || merged.length >= 500) return;
+        seen[v.viewer] = true;
+        merged.push({ viewer: String(v.viewer),
+          date: Number(v.date) });
+        if (v.viewer === me) present = true;
+      });
+      if (!present) merged.push({ viewer: me, date: Date.now() });
+      await putJson(storyViewsKey(item.owner, item.id), {
+        v: 1, owner: item.owner, id: item.id,
+        exp: Number(item.exp) || 0, views: merged
+      });
+      var verify = await getJson(storyViewsKey(item.owner, item.id));
+      var ok = verify && Array.isArray(verify.views)
+        && verify.views.some(function (v) {
+          return v && v.viewer === me;
+        });
+      if (ok) { storage.set(marker, '1'); return; }
+    }
+  } catch (e) { /* la vue repartira a la prochaine ouverture */ }
+}
+async function fetchStoryViews(item) {
+  var me = myPseudo();
+  if (!me || !item || item.owner !== me) return [];
+  var index = await getJson(storyViewsKey(me, item.id));
+  var views = (index && Array.isArray(index.views)) ? index.views : [];
+  var byViewer = {};
+  views.forEach(function (v) {
+    if (!v || !v.viewer || !(Number(v.date) > 0)
+        || v.viewer === me) return;
+    var old = byViewer[v.viewer];
+    if (!old || Number(v.date) > old.date) {
+      byViewer[v.viewer] = { viewer: String(v.viewer),
+        date: Number(v.date) };
+    }
+  });
+  return Object.keys(byViewer).map(function (k) {
+    return byViewer[k];
+  }).sort(function (a, b) { return b.date - a.date; });
 }
 async function deleteStory(itemOrId) {
   var me = myPseudo();
@@ -3973,9 +4069,13 @@ async function deleteStory(itemOrId) {
     else expired.push(item);
   });
   await putJson('stories/' + me, { v: 1, items: kept });
-  if (target) await deleteStoryChunks(me, target);
+  if (target) {
+    await deleteStoryChunks(me, target);
+    await deleteStoryViews(me, target.id);
+  }
   for (var i = 0; i < expired.length; i++) {
     await deleteStoryChunks(me, expired[i]);
+    await deleteStoryViews(me, expired[i].id);
   }
   return !!target;
 }
@@ -4065,6 +4165,7 @@ async function deleteStory(itemOrId) {
       listStories: listStories,
       fetchStory: fetchStory,
       deleteStory: deleteStory,
+      fetchStoryViews: fetchStoryViews,
       messageRequests: messageRequests,
       pendingMessageRequestCount: pendingMessageRequestCount,
       acceptMessageRequest: acceptMessageRequest,
