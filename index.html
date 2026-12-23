@@ -30,7 +30,7 @@
   <button id="settingsBtn" class="icon-btn hidden" type="button"
     aria-label="Paramètres" title="Paramètres">&#9881;</button>
   <button id="callBtn" class="icon-btn round-action hidden" type="button"
-    aria-label="Appel" title="Appel"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 10.8c1.4 2.8 3.8 5.1 6.6 6.6l2.2-2.2c.3-.3.7-.4 1-.2 1.1.4 2.3.6 3.6.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1C10.6 21 3 13.4 3 4c0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.2.2 2.5.6 3.6.1.3 0 .7-.2 1l-2.3 2.2z"/></svg></button>
+    aria-label="Appel audio" title="Appel audio"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.6 10.8c1.4 2.8 3.8 5.1 6.6 6.6l2.2-2.2c.3-.3.7-.4 1-.2 1.1.4 2.3.6 3.6.6.6 0 1 .4 1 1V20c0 .6-.4 1-1 1C10.6 21 3 13.4 3 4c0-.6.4-1 1-1h3.5c.6 0 1 .4 1 1 0 1.2.2 2.5.6 3.6.1.3 0 .7-.2 1l-2.3 2.2z"/></svg></button>
   <button id="infoBtn" class="icon-btn round-action hidden" type="button"
     aria-label="Infos" title="Infos">i</button>
 </header>
@@ -378,6 +378,14 @@
         Demandes de message ; au-delà, ils sont jetés sans être
         stockés. Accepter, Ignorer (silence 30 jours) ou Bloquer
         (messages, demandes d'ami et stories empêchés).</li>
+        <li><strong>Appels audio</strong> : bouton téléphone dans
+        une discussion, si ton navigateur et un appareil de la
+        personne sont compatibles (Android 6 minimum côté
+        Android, appli à jour des deux côtés). L'appli doit être
+        ouverte des deux côtés (pas de sonnerie appli fermée),
+        et certains réseaux (NAT symétrique, sans relais TURN)
+        peuvent empêcher la connexion : dans ce cas, envoie un
+        message vocal.</li>
         <li>Texte, photos et messages vocaux, chiffrés de bout en bout.
         Photo réduite à 1024 px maximum (environ 200 Ko), vocal de
         60 secondes maximum.</li>
@@ -541,6 +549,32 @@
       <button id="avatarCropCancel" class="link" type="button">Annuler</button>
       <button id="avatarCropConfirm" class="primary" type="button">Valider</button>
     </div>
+  </div>
+</div>
+
+<div id="callOverlay" class="hidden" role="dialog" aria-label="Appel audio">
+  <div id="callCard">
+    <div id="callAvatar" class="avatar avatar-call" aria-hidden="true"></div>
+    <div id="callName"></div>
+    <div id="callPeerId" class="hint"></div>
+    <div id="callStatus" role="status">Appel…</div>
+    <div id="callDuration"></div>
+    <audio id="callRemoteAudio" autoplay playsinline></audio>
+    <div id="callActions">
+      <button id="callDeclineBtn" class="call-action call-decline hidden" type="button">Refuser</button>
+      <button id="callAcceptBtn" class="call-action call-accept hidden" type="button">Accepter</button>
+      <button id="callMuteBtn" class="call-action call-mute hidden" type="button" aria-pressed="false">Couper le micro</button>
+      <button id="callHangupBtn" class="call-action call-hangup hidden" type="button">Raccrocher</button>
+    </div>
+  </div>
+</div>
+
+<div id="callNoticeOverlay" class="hidden" role="dialog" aria-label="Appel audio impossible">
+  <div id="callNoticeCard">
+    <h2>Appel audio impossible</h2>
+    <p id="callNoticeText"></p>
+    <button id="callNoticeVoiceBtn" class="primary" type="button">Envoyer un message vocal</button>
+    <button id="callNoticeCloseBtn" class="link" type="button">Fermer</button>
   </div>
 </div>
 

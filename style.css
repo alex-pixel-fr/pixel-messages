@@ -640,3 +640,61 @@ header,#composer,.card,.bubble.theirs,#tabs button,.story-tile{
 #composer{border-radius:28px;margin:8px;padding-left:10px;padding-right:10px}
 .bubble.mine{background:linear-gradient(135deg,rgba(11,87,208,.88),rgba(66,133,244,.72));box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 18px rgba(11,87,208,.22)}
 @media(prefers-color-scheme:dark){header,#composer,.card,.bubble.theirs{background:linear-gradient(135deg,rgba(45,48,55,.62),rgba(25,27,32,.38));border-color:rgba(255,255,255,.18)}}
+
+/* Appels audio WebRTC (feat:7) */
+#callOverlay {
+  position: fixed; inset: 0; z-index: 80;
+  background: rgba(8, 20, 40, .88);
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px; box-sizing: border-box;
+}
+#callCard {
+  width: 100%; max-width: 380px; text-align: center; color: #fff;
+  padding: calc(24px + env(safe-area-inset-top)) 20px
+    calc(24px + env(safe-area-inset-bottom));
+}
+.avatar-call {
+  width: 104px; height: 104px; font-size: 42px; margin: 0 auto;
+}
+.avatar-call.ringing { animation: call-pulse 1.2s ease-in-out infinite; }
+@keyframes call-pulse {
+  0%, 100% { transform: scale(1); box-shadow: 0 0 0 0 rgba(255,255,255,.35); }
+  50% { transform: scale(1.05); box-shadow: 0 0 0 18px rgba(255,255,255,0); }
+}
+#callName { font-size: 26px; font-weight: 650; margin-top: 16px; }
+#callPeerId { color: rgba(255,255,255,.75); margin-top: 4px; }
+#callStatus { font-size: 17px; margin-top: 14px; }
+#callDuration {
+  font-size: 16px; margin-top: 6px; min-height: 20px;
+  font-variant-numeric: tabular-nums; color: rgba(255,255,255,.85);
+}
+#callRemoteAudio { display: none; }
+#callActions {
+  display: flex; gap: 12px; justify-content: center;
+  flex-wrap: wrap; margin-top: 26px;
+}
+.call-action {
+  border: none; border-radius: 999px; padding: 15px 24px;
+  font-size: 16px; font-weight: 700; cursor: pointer;
+  min-width: 132px;
+}
+.call-accept { background: #1e8e3e; color: #fff; }
+.call-decline, .call-hangup { background: #d93025; color: #fff; }
+.call-mute { background: rgba(255,255,255,.16); color: #fff; }
+.call-mute.muted { background: #f9ab00; color: #202124; }
+#callNoticeOverlay {
+  position: fixed; inset: 0; z-index: 81;
+  background: rgba(0,0,0,.5);
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px; box-sizing: border-box;
+}
+#callNoticeCard {
+  width: 100%; max-width: 380px; background: #fff; color: #1f1f1f;
+  border-radius: 28px; padding: 24px 22px 14px;
+  box-shadow: 0 12px 40px rgba(0,0,0,.28);
+}
+#callNoticeCard h2 { margin: 0 0 10px; font-size: 20px; }
+#callNoticeText { line-height: 1.5; margin: 0 0 8px; }
+@media (prefers-color-scheme: dark) {
+  #callNoticeCard { background: #211f26; color: #e6e0e9; }
+}

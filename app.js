@@ -44,6 +44,7 @@
   var listProfileRefreshInFlight = false;
   var isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
   var isStandalone = window.navigator.standalone === true
+    || window.__PIXEL_NATIVE__ === true
     || window.matchMedia('(display-mode: standalone)').matches;
 
   function newId() {
@@ -1543,6 +1544,10 @@
       var changed = await client.receiveMessages(
         (!document.hidden && currentView === 'chat') ? openPseudo : null);
       firstReceiveDone = true;
+      // Signaux d'appel CALL1 relevés au même polling (même
+      // hors discussion, même au premier relevé : une offre de
+      // plus de 60 s a déjà été ignorée côté protocole).
+      drainCallSignalsUi();
       // Accusés Vu reçus : réafficher sans notification.
       var receipts = client.drainReceiptUpdates();
       if (changed.length || receipts.length) {
@@ -1585,6 +1590,7 @@
       if (changed.length) maybeSendSeen();
       return true;
     } catch (e) {
+      drainCallSignalsUi();
       if (warnIdentityStale(e)) return false;
       if (e.keyChanged) {
         if (keyChangeDeclined[e.keyChanged]) return false;
@@ -1750,7 +1756,10 @@
       // 2) Envoi en cours ou cooldown 429 : aucun relevé,
       // amis, accusé, profil ou story.
       if (client.nonEssentialPaused()) return;
-      var interval = document.hidden ? 30000
+      // Pendant un appel, relevé accéléré (réponse/raccroché
+      // via le même polling) ; sinon rythme habituel.
+      var interval = call ? (call.state === 'active' ? 3000 : 1500)
+        : document.hidden ? 30000
         : currentView === 'chat' ? 3000 : 8000;
       if (now - lastReceiveAt >= interval) {
         lastPollAt = now;
@@ -1787,6 +1796,549 @@
     receive(true);
     retryPending();
     startPolling();
+  }
+
+  // ---------- Appels audio WebRTC (feat:7) ----------
+  // Signalisation chiffrée E2E CALL1 via la boîte existante
+  // (crypto.js), SDP non-trickle (ICE complet, timeout 3 s),
+  // STUN Cloudflare, pas de TURN : certains NAT symétriques
+  // ne connecteront pas (message clair, repli vocal proposé).
+  // Un seul appel à la fois ; sonnerie 45 s max des deux côtés.
+  var call = null;
+  var callNoticePeer = null;
+  var CALL_RING_TIMEOUT_MS = 45000;
+  var CALL_ICE_TIMEOUT_MS = 3000;
+  var CALL_CONNECT_TIMEOUT_MS = 30000;
+
+  function myCallCaps() {
+    return client.myCallCaps ? client.myCallCaps()
+      : PM.detectCallCaps();
+  }
+  function setCallStatus(text) {
+    $('callStatus').textContent = text;
+  }
+  function renderCallUi() {
+    if (!call) {
+      $('callOverlay').classList.add('hidden');
+      return;
+    }
+    $('callOverlay').classList.remove('hidden');
+    $('callName').textContent = titleFor(call.peer);
+    $('callPeerId').textContent = displayId(call.peer);
+    fillAvatarEl($('callAvatar'), contactName(call.peer), call.peer,
+      client.contactProfile(call.peer).avatar);
+    $('callAvatar').classList.toggle('ringing',
+      call.state === 'ringing' || call.state === 'calling');
+    var incoming = call.direction === 'in'
+      && call.state === 'ringing';
+    $('callAcceptBtn').classList.toggle('hidden', !incoming);
+    $('callDeclineBtn').classList.toggle('hidden', !incoming);
+    $('callHangupBtn').classList.toggle('hidden', incoming);
+    $('callMuteBtn').classList.toggle('hidden',
+      incoming || !call.localStream);
+    $('callMuteBtn').textContent = call.muted
+      ? 'Réactiver le micro' : 'Couper le micro';
+    $('callMuteBtn').setAttribute('aria-pressed',
+      call.muted ? 'true' : 'false');
+    $('callMuteBtn').classList.toggle('muted', !!call.muted);
+    $('callDuration').textContent =
+      (call.state === 'active' && call.startedAt)
+        ? fmtDur((Date.now() - call.startedAt) / 1000) : '';
+  }
+  function showCallNotice(peer, message) {
+    callNoticePeer = peer;
+    $('callNoticeText').textContent = message;
+    $('callNoticeOverlay').classList.remove('hidden');
+  }
+  function hideCallNotice() {
+    $('callNoticeOverlay').classList.add('hidden');
+    callNoticePeer = null;
+  }
+  // Message clair quand aucun appareil du contact n'est
+  // compatible appels (Android < 6 signalé nommément).
+  function callUnsupportedMessage(peer, support) {
+    var name = titleFor(peer);
+    if (support && support.androidTooOld && !support.hasIosOrWeb) {
+      var d = support.androidTooOld;
+      var osLabel = d.os || (d.sdk ? 'sdk ' + d.sdk : '');
+      return name + ' est sur un Android trop ancien pour les '
+        + 'appels audio' + (osLabel ? ' (' + osLabel + ')' : '')
+        + ' : il faut Android 6 minimum. Tu peux lui envoyer '
+        + 'un message vocal à la place.';
+    }
+    if (support && support.hasAndroid && !support.hasIosOrWeb) {
+      return name + ' ne peut pas encore recevoir d\'appels '
+        + 'audio : son appli Pixel Messages Android n\'est pas '
+        + 'à jour (ou les appels y sont indisponibles). '
+        + 'Demande-lui de la mettre à jour, ou envoie-lui un '
+        + 'message vocal.';
+    }
+    if (support && support.hasIosOrWeb) {
+      return name + ' ne peut pas encore recevoir d\'appels '
+        + 'audio sur son iPhone/navigateur (appli ou navigateur '
+        + 'pas à jour). Envoie-lui un message vocal à la place.';
+    }
+    return name + ' ne peut pas recevoir d\'appels audio pour '
+      + 'le moment : aucun de ses appareils n\'est compatible '
+      + 'appels (appli trop ancienne ?). Envoie-lui un message '
+      + 'vocal à la place.';
+  }
+  function sendCallSignalQuiet(peer, signal, targetDev) {
+    return client.sendCallSignal(peer, signal, targetDev)
+      .catch(function () { /* best effort (end/decline/busy) */ });
+  }
+  function stopCallTracks(c) {
+    if (c && c.localStream) {
+      c.localStream.getTracks().forEach(function (t) {
+        try { t.stop(); } catch (e) {}
+      });
+      c.localStream = null;
+    }
+  }
+  // Nettoyage complet : timers, micro, PeerConnection, audio.
+  function cleanupCall(c, message) {
+    if (!c) c = call;
+    if (!c) return;
+    if (call === c) call = null;
+    clearTimeout(c.ringTimer);
+    clearTimeout(c.connectTimer);
+    clearTimeout(c.disconnectTimer);
+    clearInterval(c.durationTimer);
+    stopCallTracks(c);
+    if (c.pc) {
+      try {
+        c.pc.ontrack = null;
+        c.pc.onconnectionstatechange = null;
+        c.pc.oniceconnectionstatechange = null;
+        c.pc.close();
+      } catch (e) {}
+      c.pc = null;
+    }
+    c.remoteStream = null;
+    var audio = $('callRemoteAudio');
+    try { audio.pause(); } catch (e) {}
+    audio.srcObject = null;
+    renderCallUi();
+    if (message) toast(message, 6000);
+  }
+  function failCall(c, message) {
+    if (!c || call !== c) return;
+    sendCallSignalQuiet(c.peer,
+      { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+    cleanupCall(c, message);
+  }
+  function startCallDurationTimer(c) {
+    clearInterval(c.durationTimer);
+    c.durationTimer = setInterval(function () {
+      if (call === c && c.state === 'active') renderCallUi();
+    }, 500);
+  }
+  function armCallConnectTimeout(c) {
+    clearTimeout(c.connectTimer);
+    c.connectTimer = setTimeout(function () {
+      if (call === c && c.state === 'connecting') {
+        failCall(c, 'Connexion d\'appel impossible (réseau/NAT '
+          + 'sans relais TURN). Réessaie ou envoie un vocal.');
+      }
+    }, CALL_CONNECT_TIMEOUT_MS);
+  }
+  function handleCallConnectionState(c) {
+    if (!call || call !== c || !c.pc) return;
+    var cs = c.pc.connectionState;
+    var ice = c.pc.iceConnectionState;
+    if (cs === 'connected' || ice === 'connected'
+        || ice === 'completed') {
+      clearTimeout(c.disconnectTimer);
+      if (c.state !== 'active') {
+        c.state = 'active';
+        c.startedAt = Date.now();
+        clearTimeout(c.ringTimer);
+        clearTimeout(c.connectTimer);
+        setCallStatus('En appel');
+        startCallDurationTimer(c);
+        renderCallUi();
+      }
+    } else if (cs === 'failed' || ice === 'failed') {
+      failCall(c, 'Connexion d\'appel impossible (réseau/NAT '
+        + 'sans relais TURN). Réessaie ou envoie un vocal.');
+    } else if ((cs === 'disconnected' || ice === 'disconnected')
+        && c.state === 'active') {
+      setCallStatus('Connexion instable…');
+      clearTimeout(c.disconnectTimer);
+      c.disconnectTimer = setTimeout(function () {
+        if (call === c) {
+          failCall(c, 'Appel interrompu (connexion perdue).');
+        }
+      }, 8000);
+    }
+  }
+  function createCallPeer(c) {
+    var pc = new RTCPeerConnection({
+      iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }]
+    });
+    c.pc = pc;
+    pc.ontrack = function (ev) {
+      var stream = (ev.streams && ev.streams[0])
+        || c.remoteStream || new MediaStream();
+      if (!ev.streams || !ev.streams[0]) {
+        try { stream.addTrack(ev.track); } catch (e) {}
+      }
+      c.remoteStream = stream;
+      var audio = $('callRemoteAudio');
+      if (audio.srcObject !== stream) audio.srcObject = stream;
+      var played = audio.play();
+      if (played && played.catch) played.catch(function () {});
+    };
+    pc.onconnectionstatechange = function () {
+      handleCallConnectionState(c);
+    };
+    pc.oniceconnectionstatechange = function () {
+      handleCallConnectionState(c);
+    };
+    return pc;
+  }
+  // SDP non-trickle : attendre la fin de la collecte ICE
+  // (3 s max, puis on envoie le SDP avec les candidats déjà là).
+  function waitIceGathering(pc) {
+    return new Promise(function (resolve) {
+      if (!pc || pc.iceGatheringState === 'complete') {
+        resolve();
+        return;
+      }
+      var done = false;
+      var timer = setTimeout(finish, CALL_ICE_TIMEOUT_MS);
+      function check() {
+        if (pc.iceGatheringState === 'complete') finish();
+      }
+      function finish() {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        try {
+          pc.removeEventListener('icegatheringstatechange', check);
+        } catch (e) {}
+        resolve();
+      }
+      pc.addEventListener('icegatheringstatechange', check);
+    });
+  }
+  async function getCallStream() {
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      });
+    } catch (e) {
+      if (e && (e.name === 'OverconstrainedError'
+          || e.name === 'ConstraintNotSatisfiedError')) {
+        return navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      throw e;
+    }
+  }
+  function callMicErrorMessage(e, answering) {
+    if (e && (e.name === 'NotAllowedError'
+        || e.name === 'SecurityError')) {
+      return 'Micro refusé : autorise le micro pour '
+        + (answering ? 'répondre.' : 'appeler.');
+    }
+    if (e && e.name === 'NotFoundError') {
+      return 'Aucun micro trouvé sur cet appareil.';
+    }
+    return null;
+  }
+  async function startCall(peer) {
+    if (!peer) return;
+    if (call) {
+      toast('Tu es déjà en appel avec ' + titleFor(call.peer) + '.');
+      return;
+    }
+    if (recorder || recordStarting) {
+      toast('Termine d\'abord ton message vocal.');
+      return;
+    }
+    if (!myCallCaps().calls) {
+      showCallNotice(peer, 'Les appels audio ne sont pas '
+        + 'disponibles dans ce navigateur (WebRTC ou micro '
+        + 'absent, ou page non sécurisée). Ouvre Pixel Messages '
+        + 'en https dans un navigateur récent, ou envoie un '
+        + 'message vocal.');
+      return;
+    }
+    busy(true);
+    var info;
+    try {
+      info = await client.contactCallInfo(peer);
+    } catch (e) {
+      busy(false);
+      toast(e.message);
+      return;
+    }
+    busy(false);
+    if (call) return; // un appel entrant a pris la place
+    if (!info.exists) {
+      showCallNotice(peer, titleFor(peer) + ' est introuvable '
+        + 'sur Pixel Messages. Envoie-lui un message vocal '
+        + 'quand son compte existera.');
+      return;
+    }
+    if (!info.support.canCall) {
+      showCallNotice(peer,
+        callUnsupportedMessage(peer, info.support));
+      return;
+    }
+    var c = {
+      id: newId(), peer: info.pseudo || peer, peerDev: '',
+      direction: 'out', state: 'calling', pc: null,
+      localStream: null, remoteStream: null, muted: false,
+      startedAt: 0, offerSent: false, offerAttempted: false,
+      cancelled: false, known: true
+    };
+    call = c;
+    setCallStatus('Appel de ' + titleFor(c.peer) + '…');
+    renderCallUi();
+    try {
+      c.localStream = await getCallStream();
+      if (call !== c) { stopCallTracks(c); return; }
+      renderCallUi();
+      var pc = createCallPeer(c);
+      c.localStream.getTracks().forEach(function (t) {
+        pc.addTrack(t, c.localStream);
+      });
+      var offer = await pc.createOffer(
+        { offerToReceiveAudio: true });
+      await pc.setLocalDescription(offer);
+      await waitIceGathering(pc);
+      if (call !== c) return;
+      setCallStatus('Sonnerie chez ' + titleFor(c.peer) + '…');
+      c.offerAttempted = true;
+      await client.sendCallSignal(c.peer, {
+        id: c.id, kind: 'offer',
+        sdp: pc.localDescription.sdp, ts: Date.now()
+      });
+      c.offerSent = true;
+      if (call !== c) {
+        sendCallSignalQuiet(c.peer,
+          { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+        return;
+      }
+      c.ringTimer = setTimeout(function () {
+        if (call === c && c.state === 'calling') {
+          sendCallSignalQuiet(c.peer,
+            { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+          cleanupCall(c,
+            'Pas de réponse de ' + titleFor(c.peer) + '.');
+        }
+      }, CALL_RING_TIMEOUT_MS);
+      receive(false);
+    } catch (e) {
+      if (call !== c) return;
+      if (c.offerAttempted) {
+        sendCallSignalQuiet(c.peer,
+          { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+      }
+      cleanupCall(c, callMicErrorMessage(e, false)
+        || e.message || 'Appel impossible.');
+    }
+  }
+  function handleIncomingOffer(entry) {
+    var sig = entry.signal;
+    // Inconnu (ni ami ni contact accepté) : silence total,
+    // comme Android. crypto.js ne met déjà pas ces offres
+    // en file ; garde ici aussi (bloqués jamais).
+    if (entry.known === false) return;
+    if (call) {
+      if (call.id === sig.id) return; // doublon de la même offre
+      sendCallSignalQuiet(entry.from,
+        { id: sig.id, kind: 'busy', ts: Date.now() },
+        entry.fromDev);
+      return;
+    }
+    if (!myCallCaps().calls) {
+      sendCallSignalQuiet(entry.from,
+        { id: sig.id, kind: 'decline', ts: Date.now() },
+        entry.fromDev);
+      toast('Appel de ' + titleFor(entry.from) + ' refusé : '
+        + 'appels non disponibles dans ce navigateur.');
+      return;
+    }
+    var c = {
+      id: sig.id, peer: entry.from,
+      peerDev: entry.fromDev || sig.fromDev || '',
+      direction: 'in', state: 'ringing', pc: null,
+      localStream: null, remoteStream: null, muted: false,
+      startedAt: 0, offerSdp: sig.sdp,
+      known: entry.known !== false, cancelled: false
+    };
+    call = c;
+    setCallStatus('Appel audio entrant');
+    renderCallUi();
+    if (navigator.vibrate) {
+      try { navigator.vibrate([300, 150, 300]); } catch (e) {}
+    }
+    showLocalNotification('Appel entrant',
+      titleFor(c.peer) + ' t\'appelle sur Pixel Messages.',
+      c.peer);
+    if (!document.hidden) {
+      toast('Appel entrant de ' + titleFor(c.peer), 8000);
+    }
+    c.ringTimer = setTimeout(function () {
+      if (call === c && c.state === 'ringing') {
+        cleanupCall(c,
+          'Appel manqué de ' + titleFor(c.peer) + '.');
+      }
+    }, CALL_RING_TIMEOUT_MS);
+    client.refreshContactProfile(c.peer, false).then(function () {
+      if (call === c) renderCallUi();
+    }).catch(function () {});
+  }
+  function handleCallSignal(entry) {
+    var sig = entry && entry.signal;
+    if (!sig) return;
+    if (sig.kind === 'offer') {
+      handleIncomingOffer(entry);
+      return;
+    }
+    if (!call || call.id !== sig.id) {
+      // Réponse tardive (j'ai raccroché / timeout) : libérer
+      // l'appareil qui a répondu.
+      if (sig.kind === 'answer') {
+        sendCallSignalQuiet(entry.from,
+          { id: sig.id, kind: 'end', ts: Date.now() },
+          entry.fromDev);
+      }
+      return;
+    }
+    var c = call;
+    if (sig.kind === 'answer') {
+      if (c.direction !== 'out') return;
+      if (c.state === 'connecting' || c.state === 'active') {
+        // Un autre appareil du contact a aussi répondu :
+        // le libérer sans toucher à l'appel en cours.
+        if (entry.fromDev && entry.fromDev !== c.peerDev) {
+          sendCallSignalQuiet(c.peer,
+            { id: c.id, kind: 'end', ts: Date.now() },
+            entry.fromDev);
+        }
+        return;
+      }
+      c.peerDev = entry.fromDev || sig.fromDev || c.peerDev;
+      c.state = 'connecting';
+      clearTimeout(c.ringTimer);
+      setCallStatus('Connexion…');
+      renderCallUi();
+      armCallConnectTimeout(c);
+      c.pc.setRemoteDescription(
+        { type: 'answer', sdp: sig.sdp }).catch(function () {
+          failCall(c, 'Réponse d\'appel illisible. Réessaie '
+            + 'ou envoie un vocal.');
+        });
+    } else if (sig.kind === 'decline') {
+      // Après une réponse, un refus d'un autre appareil du
+      // contact ne doit pas couper l'appel en cours.
+      if (c.direction === 'out' && c.state === 'calling') {
+        cleanupCall(c,
+          titleFor(c.peer) + ' a refusé l\'appel.');
+      }
+    } else if (sig.kind === 'busy') {
+      if (c.direction === 'out' && c.state === 'calling') {
+        cleanupCall(c, titleFor(c.peer)
+          + ' est déjà en appel (occupé).');
+      }
+    } else if (sig.kind === 'end') {
+      if (c.state === 'active' && c.peerDev && entry.fromDev
+          && entry.fromDev !== c.peerDev) {
+        return; // raccroché depuis un autre appareil : ignoré
+      }
+      cleanupCall(c, c.state === 'ringing'
+        ? 'Appel manqué de ' + titleFor(c.peer) + '.'
+        : c.state === 'active' ? 'Appel terminé.'
+        : 'Appel terminé par ' + titleFor(c.peer) + '.');
+    }
+  }
+  function drainCallSignalsUi() {
+    if (!client.drainCallSignals) return;
+    client.drainCallSignals().forEach(handleCallSignal);
+  }
+  async function acceptCall() {
+    var c = call;
+    if (!c || c.direction !== 'in' || c.state !== 'ringing') {
+      return;
+    }
+    c.state = 'connecting';
+    clearTimeout(c.ringTimer);
+    setCallStatus('Connexion…');
+    renderCallUi();
+    armCallConnectTimeout(c);
+    try {
+      c.localStream = await getCallStream();
+      if (call !== c) { stopCallTracks(c); return; }
+      renderCallUi();
+      var pc = createCallPeer(c);
+      c.localStream.getTracks().forEach(function (t) {
+        pc.addTrack(t, c.localStream);
+      });
+      await pc.setRemoteDescription(
+        { type: 'offer', sdp: c.offerSdp });
+      var answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await waitIceGathering(pc);
+      if (call !== c) return;
+      await client.sendCallSignal(c.peer, {
+        id: c.id, kind: 'answer',
+        sdp: pc.localDescription.sdp, ts: Date.now()
+      }, c.peerDev);
+      if (call !== c) {
+        sendCallSignalQuiet(c.peer,
+          { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+        return;
+      }
+      renderCallUi();
+      receive(false);
+    } catch (e) {
+      if (call !== c) return;
+      var micMsg = callMicErrorMessage(e, true);
+      sendCallSignalQuiet(c.peer, {
+        id: c.id, kind: micMsg ? 'decline' : 'end',
+        ts: Date.now()
+      }, c.peerDev);
+      cleanupCall(c, micMsg
+        || ('Impossible de répondre : '
+          + (e.message || 'erreur')));
+    }
+  }
+  function declineCall() {
+    var c = call;
+    if (!c) return;
+    sendCallSignalQuiet(c.peer,
+      { id: c.id, kind: 'decline', ts: Date.now() }, c.peerDev);
+    cleanupCall(c);
+  }
+  function hangupCall() {
+    var c = call;
+    if (!c) return;
+    c.cancelled = true;
+    if (c.direction === 'in' && c.state === 'ringing') {
+      declineCall();
+      return;
+    }
+    if (c.offerSent || c.direction === 'in'
+        || c.state === 'active' || c.state === 'connecting') {
+      sendCallSignalQuiet(c.peer,
+        { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+    }
+    cleanupCall(c);
+  }
+  function toggleCallMute() {
+    if (!call || !call.localStream) return;
+    call.muted = !call.muted;
+    call.localStream.getAudioTracks().forEach(function (t) {
+      t.enabled = !call.muted;
+    });
+    renderCallUi();
   }
 
   // ---------- Actions ----------
@@ -2222,6 +2774,8 @@
         + 'sera alors réajouté.')) {
       return;
     }
+    if (call) hangupCall();
+    hideCallNotice();
     stopPolling();
     stopAllVoices(true);
     if (recorder) finishRecording(true);
@@ -3169,8 +3723,25 @@ client.markSent(openPseudo, id);
     toast('Nom personnalisé enregistré juste pour toi.');
   });
   $('callBtn').addEventListener('click', function () {
-    toast('Appel audio en direct impossible sans serveur d\'appel. '
-      + 'Envoie un message vocal avec le micro.', 6000);
+    startCall(openPseudo);
+  });
+  $('callAcceptBtn').addEventListener('click', acceptCall);
+  $('callDeclineBtn').addEventListener('click', declineCall);
+  $('callHangupBtn').addEventListener('click', hangupCall);
+  $('callMuteBtn').addEventListener('click', toggleCallMute);
+  $('callNoticeCloseBtn').addEventListener('click',
+    hideCallNotice);
+  $('callNoticeOverlay').addEventListener('click', function (e) {
+    if (e.target === $('callNoticeOverlay')) hideCallNotice();
+  });
+  $('callNoticeVoiceBtn').addEventListener('click', function () {
+    var peer = callNoticePeer;
+    hideCallNotice();
+    if (!peer) return;
+    if (currentView !== 'chat' || openPseudo !== peer) {
+      openChat(peer);
+    }
+    startRecording('tap');
   });
   $('settingsBtn').addEventListener('click', openSettings);
   bindAdminUi();
@@ -3241,6 +3812,12 @@ client.markSent(openPseudo, id);
   });
   window.addEventListener('pagehide', function () {
     hiddenSince = Date.now();
+    if (call && (call.state === 'active'
+        || call.state === 'connecting' || call.offerSent)) {
+      sendCallSignalQuiet(call.peer,
+        { id: call.id, kind: 'end', ts: Date.now() },
+        call.peerDev);
+    }
   });
 
   // Aide installation iPhone (Safari, pas encore sur l'écran d'accueil)
@@ -3287,7 +3864,7 @@ client.markSent(openPseudo, id);
     show('onboarding');
   }
 
-  if ('serviceWorker' in navigator) {
+  if ('serviceWorker' in navigator && !window.__PIXEL_NATIVE__) {
     navigator.serviceWorker.register('sw.js')
       .then(function (reg) { swRegistration = reg; })
       .catch(function () {});

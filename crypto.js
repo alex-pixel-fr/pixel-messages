@@ -50,6 +50,18 @@
 // empêche durablement messages/demandes d'ami/stories.
 // Acceptation/refus/blocage sont synchronisés à mes autres
 // appareils par copie ctl:sync \u0001MSGSYNC1|{...}.
+// Appels audio WebRTC (feat:7) : chaque appareil de
+// dir/<pseudo>.devices[] publie calls (bool), platform
+// ("ios"/"web" ici, "android" côté Android), sdk (0 web) et
+// os (résumé userAgent/platform). Signalisation chiffrée de
+// bout en bout dans la boîte normale, jamais affichée :
+//   \u0001CALL1|{v:1,id,kind:"offer|answer|decline|end|busy",
+//   sdp?,ts,fromDev?} (ctl:"call", une copie par appareil
+//   destinataire feat>=7 compatible appels, ou l'appareil
+//   fromDev pour answer/decline/end/busy ; offre expirée
+//   après 60 s ignorée). SDP non-trickle (ICE complet,
+//   STUN stun:stun.cloudflare.com:3478, pas de TURN : certains
+//   réseaux NAT symétriques ne connecteront pas).
 // Manifeste média (texte chiffré, boîte normale) :
 //   \u0001MEDIA1|<photo|voice>|<id>|<morceaux>|<octets>|<durée s>
 // Accusé Vu (texte chiffré, boîte normale, id propre aléatoire) :
@@ -81,8 +93,15 @@
   var MEDIA_MAX_CHUNKS = 8;
   var MEDIA_MAX_BYTES = 240 * 1024;
   // feat:6 = stories 24 h + demandes de messages des inconnus.
-  // SEEN1 inchangé : envoyé dès que le contact a feat >= 2.
-  var FEAT = 6;
+  // feat:7 = appels audio WebRTC (CALL1 + capacités par
+  // appareil dans devices[]). SEEN1 inchangé : envoyé dès que
+  // le contact a feat >= 2 ; stories toujours scellées pour
+  // les appareils feat>=6 (STORY_FEAT), pas seulement feat:7.
+  var FEAT = 7;
+  var STORY_FEAT = 6;
+  var CALL_FEAT = 7;
+  var CALL_OFFER_TTL_MS = 60000; // offre plus vieille : ignorée
+  var CALL_SDP_MAX = 30000;
   // Stories (protocole commun Android/PWA, exact) : fichier
   // 720*1024 octets max, base64 découpé en segments de
   // 40 000 caractères, 24 morceaux max (donc ~720 000 octets
@@ -518,6 +537,175 @@
     if (p.length < 3 || !p[1] || !(date > 0)) return { invalid: true };
     return { id: p[1], date: date };
   }
+  // ---------- Appels audio WebRTC (feat:7) ----------
+  // Capacités de CET appareil, publiées dans devices[] :
+  // calls=true si RTCPeerConnection + getUserMedia sont là
+  // (ils n'existent qu'en contexte sécurisé : https, ou le
+  // schéma custom localhost de l'appli iOS native ; un http
+  // non sécurisé explicite force calls=false), platform
+  // "ios" si iOS sinon "web", sdk=0, os = résumé court du
+  // userAgent/platform. env injectable pour les tests.
+  function detectCallCaps(env) {
+    env = env || {};
+    var nav = env.navigator
+      || (typeof global !== 'undefined' ? global.navigator : null)
+      || {};
+    var ua = String(nav.userAgent || '');
+    var isIos = /iPhone|iPad|iPod/.test(ua)
+      || (nav.platform === 'MacIntel' && nav.maxTouchPoints > 1);
+    var rtc = ('RTCPeerConnection' in env) ? env.RTCPeerConnection
+      : (typeof global !== 'undefined'
+        ? global.RTCPeerConnection : undefined);
+    var secure = ('isSecureContext' in env) ? env.isSecureContext
+      : (typeof global !== 'undefined'
+        ? global.isSecureContext : undefined);
+    var protocol = env.locationProtocol
+      || (typeof global !== 'undefined' && global.location
+        ? global.location.protocol : '');
+    var calls = !!rtc
+      && !!(nav.mediaDevices
+        && typeof nav.mediaDevices.getUserMedia === 'function')
+      && !(secure === false && protocol === 'http:');
+    var os = '';
+    var m;
+    if (isIos) {
+      m = ua.match(/OS (\d+)[_.](\d+)/);
+      os = 'iOS' + (m ? ' ' + m[1] + '.' + m[2] : '');
+    } else if ((m = ua.match(/Android (\d+(?:\.\d+)?)/))) {
+      os = 'Android ' + m[1];
+    } else if ((m = ua.match(/Mac OS X (\d+)[_.](\d+)/))) {
+      os = 'macOS ' + m[1] + '.' + m[2];
+    } else if (/Windows/.test(ua)) {
+      os = 'Windows';
+    } else if (/Linux/.test(ua)) {
+      os = 'Linux';
+    }
+    var browser = /Edg\//.test(ua) ? 'Edge'
+      : /CriOS|Chrome\//.test(ua) ? 'Chrome'
+      : /FxiOS|Firefox\//.test(ua) ? 'Firefox'
+      : /Safari\//.test(ua) ? 'Safari' : '';
+    os = (os + (browser ? ' ' + browser : '')).trim()
+      || String(nav.platform || 'web');
+    return {
+      calls: calls,
+      platform: isIos ? 'ios' : 'web',
+      sdk: 0,
+      os: os.replace(/[\u0000-\u001f\u007f]/g, ' ').substring(0, 60)
+    };
+  }
+  // Capacités relues d'un appareil d'annuaire (champs bornés,
+  // un ancien appareil sans ces champs donne calls=false).
+  function cleanCallCaps(d) {
+    d = d || {};
+    var platform = String(d.platform || '').toLowerCase();
+    if (!/^[a-z0-9_-]{1,16}$/.test(platform)) platform = '';
+    var sdk = parseInt(d.sdk, 10);
+    return {
+      calls: d.calls === true,
+      platform: platform,
+      sdk: (sdk > 0 && sdk < 10000) ? sdk : 0,
+      os: (typeof d.os === 'string')
+        ? d.os.replace(/[\u0000-\u001f\u007f]/g, ' ')
+          .trim().substring(0, 60)
+        : ''
+    };
+  }
+  // Un contact peut-il recevoir un appel ? canCall si au moins
+  // un appareil feat>=7 publie calls=true. androidTooOld =
+  // premier appareil Android < 6 (sdk < 23, ou os "Android
+  // 4.4"…) : il ne pourra jamais appeler, même à jour.
+  function callSupportForDevices(devices) {
+    var list = (devices || []).map(function (d) {
+      var caps = cleanCallCaps(d);
+      return {
+        id: d && d.id ? String(d.id) : '',
+        feat: parseInt(d && d.feat, 10) || 0,
+        calls: caps.calls, platform: caps.platform,
+        sdk: caps.sdk, os: caps.os,
+        name: (d && d.name) || ''
+      };
+    });
+    var callDevices = list.filter(function (d) {
+      return d.feat >= CALL_FEAT && d.calls;
+    });
+    var androidTooOld = null;
+    list.forEach(function (d) {
+      if (androidTooOld || d.platform !== 'android') return;
+      var m = /android\s+(\d+(?:\.\d+)?)/i.exec(d.os || '');
+      var version = m ? parseFloat(m[1]) : 0;
+      if ((d.sdk > 0 && d.sdk < 23)
+          || (version > 0 && version < 6)) {
+        androidTooOld = d;
+      }
+    });
+    return {
+      canCall: callDevices.length > 0,
+      callDevices: callDevices,
+      devices: list,
+      androidTooOld: androidTooOld,
+      hasAndroid: list.some(function (d) {
+        return d.platform === 'android';
+      }),
+      hasIosOrWeb: list.some(function (d) {
+        return d.platform === 'ios' || d.platform === 'web';
+      }),
+      maxFeat: list.reduce(function (a, d) {
+        return Math.max(a, d.feat);
+      }, 0)
+    };
+  }
+  var CALL_KINDS = ['offer', 'answer', 'decline', 'end', 'busy'];
+  // Signalisation d'appel : null si ce n'est pas un CALL1,
+  // {invalid:true} si la forme est mauvaise (jamais affiché
+  // dans les deux cas, comme tout texte commençant par \u0001).
+  function parseCallSignal(text) {
+    if (typeof text !== 'string'
+        || text.indexOf('\u0001CALL1|') !== 0) {
+      return null;
+    }
+    var obj;
+    try { obj = JSON.parse(text.substring(7)); }
+    catch (e) { return { invalid: true }; }
+    if (!obj || obj.v !== 1
+        || typeof obj.id !== 'string' || !obj.id
+        || obj.id.length > 128
+        || /[\u0000-\u001f\u007f]/.test(obj.id)
+        || CALL_KINDS.indexOf(obj.kind) < 0
+        || !(typeof obj.ts === 'number' && isFinite(obj.ts)
+          && obj.ts > 0)) {
+      return { invalid: true };
+    }
+    var out = { v: 1, id: obj.id, kind: obj.kind, ts: obj.ts };
+    if (obj.kind === 'offer' || obj.kind === 'answer') {
+      if (typeof obj.sdp !== 'string' || !obj.sdp
+          || obj.sdp.length > CALL_SDP_MAX) {
+        return { invalid: true };
+      }
+      out.sdp = obj.sdp;
+    }
+    if (obj.fromDev != null) {
+      if (typeof obj.fromDev !== 'string'
+          || obj.fromDev.length > 128) {
+        return { invalid: true };
+      }
+      if (obj.fromDev) out.fromDev = obj.fromDev;
+    }
+    return out;
+  }
+  function buildCallSignal(signal) {
+    signal = signal || {};
+    var obj = { v: 1, id: signal.id, kind: signal.kind };
+    if (signal.sdp) obj.sdp = signal.sdp;
+    obj.ts = signal.ts || Date.now();
+    if (signal.fromDev) obj.fromDev = signal.fromDev;
+    var text = '\u0001CALL1|' + JSON.stringify(obj);
+    var parsed = parseCallSignal(text);
+    if (!parsed || parsed.invalid) {
+      throw WifiError('Signal d\'appel invalide.');
+    }
+    return text;
+  }
+
   // Type MIME deviné depuis l'en-tête du fichier réassemblé : le
   // manifeste MEDIA1 ne transporte pas le format. Photo Android =
   // JPEG, vocal Android = AMR ; vocal iPhone (MediaRecorder) =
@@ -558,7 +746,18 @@
 
   // ---------- Protocole MantleDB (miroir de Wifi.java) ----------
   // storage : {get(k), set(k,v)} chaînes ; fetchFn injectable (tests).
-  function createClient(storage, fetchFn, base, legacyBase) {
+  function createClient(storage, fetchFn, base, legacyBase, options) {
+    options = options || {};
+    // Capacités d'appel de cet appareil : détection navigateur
+    // par défaut, injectables (objet ou fonction) pour les tests.
+    function myCallCaps() {
+      var c = (typeof options.callCaps === 'function')
+        ? options.callCaps() : options.callCaps;
+      if (!c) return detectCallCaps();
+      var clean = cleanCallCaps(c);
+      if (!clean.platform) clean.platform = 'web';
+      return clean;
+    }
     var customBase = !!base;
     base = base || BASE;
     legacyBase = legacyBase || (customBase ? null : LEGACY_BASE);
@@ -726,7 +925,15 @@
           });
           var devs = {}, merged = [];
           (a.devices || []).concat(b.devices || []).forEach(function (d) {
-            if (d && d.id && !devs[d.id]) { devs[d.id] = true; merged.push(d); }
+            if (!d || !d.id) return;
+            if (!(d.id in devs)) {
+              devs[d.id] = merged.length; merged.push(d);
+            } else if ((parseInt(d.feat, 10) || 0)
+                > (parseInt(merged[devs[d.id]].feat, 10) || 0)) {
+              // Même appareil plus récent côté legacy : garder
+              // son entrée (feat + capacités d'appel).
+              merged[devs[d.id]] = d;
+            }
           });
           if (merged.length) a.devices = merged;
           a.feat = Math.max(a.feat || 0, b.feat || 0);
@@ -954,15 +1161,20 @@ function identity() { return loadJson('pm_identity', null); }
       var out = [];
       if (!entry) return out;
       (entry.devices || []).forEach(function (d) {
-        if (d && d.id && d.pub) out.push({
-          id: d.id, pub: d.pub, feat: parseInt(d.feat, 10) || 0,
-          name: d.name || '', added: d.added || 0, seen: d.seen || 0
-        });
+        if (d && d.id && d.pub) {
+          var caps = cleanCallCaps(d);
+          out.push({
+            id: d.id, pub: d.pub, feat: parseInt(d.feat, 10) || 0,
+            name: d.name || '', added: d.added || 0, seen: d.seen || 0,
+            calls: caps.calls, platform: caps.platform,
+            sdk: caps.sdk, os: caps.os
+          });
+        }
       });
       if (!out.length && entry.pub) out.push({
         id: 'legacy', pub: entry.pub,
         feat: parseInt(entry.feat, 10) || 0, name: 'Ancien appareil',
-        added: 0, seen: 0
+        added: 0, seen: 0, calls: false, platform: '', sdk: 0, os: ''
       });
       return out;
     }
@@ -974,6 +1186,12 @@ function identity() { return loadJson('pm_identity', null); }
         if (d.name) o.name = d.name;
         if (d.added) o.added = d.added;
         if (d.seen) o.seen = d.seen;
+        // Capacités d'appel (feat:7) : conservées telles quelles
+        // pour les autres appareils, jamais inventées.
+        if (typeof d.calls === 'boolean') o.calls = d.calls;
+        if (d.platform) o.platform = d.platform;
+        if (typeof d.sdk === 'number') o.sdk = d.sdk;
+        if (d.os) o.os = d.os;
         return o;
       });
       entry.feat = Math.max(feat, FEAT);
@@ -981,8 +1199,30 @@ function identity() { return loadJson('pm_identity', null); }
     }
     function myDevice(pub) {
       var now = Date.now();
-      return { id: deviceId(), pub: pub, feat: FEAT, name: 'iPhone web',
-        added: now, seen: now };
+      var caps = myCallCaps();
+      return { id: deviceId(), pub: pub, feat: FEAT,
+        name: caps.platform === 'ios' ? 'iPhone web' : 'Web',
+        added: now, seen: now,
+        calls: caps.calls, platform: caps.platform,
+        sdk: caps.sdk, os: caps.os };
+    }
+    // Ré-annonce feat + capacités d'appel de cet appareil dans
+    // son entrée devices[] ; retourne true si quelque chose a
+    // changé (donc à réécrire dans dir/<moi>).
+    function refreshMyDeviceCaps(mine) {
+      if (!mine) return false;
+      var caps = myCallCaps();
+      var changed = mine.feat < FEAT
+        || mine.calls !== caps.calls
+        || (mine.platform || '') !== caps.platform
+        || (mine.sdk || 0) !== caps.sdk
+        || (mine.os || '') !== caps.os;
+      mine.feat = FEAT;
+      mine.calls = caps.calls;
+      mine.platform = caps.platform;
+      mine.sdk = caps.sdk;
+      mine.os = caps.os;
+      return changed;
     }
     function findDevice(devices, id, pub) {
       var found = null;
@@ -1000,7 +1240,8 @@ function identity() { return loadJson('pm_identity', null); }
       if (!list.length) {
         var pub = storage.get('pm_pub_' + pseudo) || '';
         if (pub) list = [{ id: 'legacy', pub: pub,
-          feat: contactProfile(pseudo).feat, name: '' }];
+          feat: contactProfile(pseudo).feat, name: '',
+          calls: false, platform: '', sdk: 0, os: '' }];
       }
       return list;
     }
@@ -1008,6 +1249,8 @@ function identity() { return loadJson('pm_identity', null); }
       var same = findDevice(devices, mine.id, null);
       if (same) {
         same.pub = mine.pub; same.feat = FEAT; same.name = mine.name;
+        same.calls = mine.calls; same.platform = mine.platform;
+        same.sdk = mine.sdk; same.os = mine.os;
         same.seen = Date.now();
         if (!same.added) same.added = same.seen;
         return devices;
@@ -1060,12 +1303,11 @@ function identity() { return loadJson('pm_identity', null); }
       var mine = identity() && findDevice(devices, deviceId(), identity().pub);
       if (mine && identity().pub === mine.pub) {
         if (deviceId() !== mine.id) storage.set('pm_device_id', mine.id);
-        // Mise à jour feat:6 : annoncer cet appareil dès le
-        // premier usage (les stories ne sont chiffrées que
-        // pour les appareils feat>=6), une seule écriture.
-        if ((mine.feat || 0) < FEAT
+        // Mise à jour feat:7 : annoncer cet appareil dès le
+        // premier usage (stories feat>=6, appels feat>=7 +
+        // capacités calls/platform/sdk/os), une seule écriture.
+        if (refreshMyDeviceCaps(mine)
             || (parseInt(entry.feat, 10) || 0) < FEAT) {
-          mine.feat = FEAT;
           mine.seen = Date.now();
           putDevices(entry, devices);
           await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry, priority));
@@ -1094,6 +1336,12 @@ function identity() { return loadJson('pm_identity', null); }
     // GET dir, pour le throttle de rafraîchissement).
     var profileWriteGen = 0; // évite qu'une synchro lente écrase un choix frais
     var receiptUpdates = []; // pseudos dont un Vu vient d'arriver
+    var callSignals = []; // signaux CALL1 reçus, à traiter par l'UI
+    function drainCallSignals() {
+      var out = callSignals;
+      callSignals = [];
+      return out;
+    }
     var keyChangedPrompts = []; // 2.9 : cles changees a proposer
     var unreadablePrompts = []; // 3.0 : illisibles gardes en attente
     var newFriendPrompts = [];
@@ -1220,7 +1468,8 @@ function queueNewFriendPrompt(pseudo) {
     async function pinKey(pseudo, pub) {
       var devices = cachedDevices(pseudo);
       if (!findDevice(devices, null, pub)) {
-        devices.push({ id: 'legacy', pub: pub, feat: 0, name: '' });
+        devices.push({ id: 'legacy', pub: pub, feat: 0, name: '',
+          calls: false, platform: '', sdk: 0, os: '' });
       }
       await pinDevices(pseudo, devices);
     }
@@ -2105,9 +2354,8 @@ var devices = devicesFromEntry(entry);
         var profile = profileFromEntry(entry);
         saveMyProfile(profile.name, profile.avatar);
 if (!(parseInt(entry.feat, 10) >= FEAT)
-            || mine.feat < FEAT || !entry.devices
+            || refreshMyDeviceCaps(mine) || !entry.devices
             || Date.now() - (mine.seen || 0) > 24 * 60 * 60 * 1000) {
-          mine.feat = FEAT;
           mine.seen = Date.now();
           putDevices(entry, devices);
           await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
@@ -2152,11 +2400,11 @@ var devices = devicesFromEntry(entry);
       }
       mutate(entry);
       entry.feat = FEAT;
-      // Photo/nom : annoncer aussi feat:6 sur CET appareil
-      // (devices[]), sinon les stories des autres ne seront
-      // pas chiffrées pour lui.
+      // Photo/nom : annoncer aussi feat:7 + capacités d'appel
+      // sur CET appareil (devices[]), sinon les stories et les
+      // appels des autres ne seront pas chiffrés pour lui.
       var myDev = findDevice(devices, deviceId(), identity().pub);
-      if (myDev) { myDev.feat = FEAT; myDev.seen = Date.now(); }
+      if (myDev) { refreshMyDeviceCaps(myDev); myDev.seen = Date.now(); }
       putDevices(entry, devices);
       cacheDevices(me, devices);
       profileWriteGen++;
@@ -2240,7 +2488,7 @@ var devices = devicesFromEntry(entry);
           devices = addOrReplaceDevice(devices, myDevice(identity().pub));
           mine = findDevice(devices, deviceId(), identity().pub);
         }
-        mine.feat = FEAT;
+        refreshMyDeviceCaps(mine);
         mine.seen = Date.now();
         putDevices(entry, devices);
         await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
@@ -2693,6 +2941,88 @@ var devices = devicesFromEntry(entry);
       return true;
     }
 
+    // ---------- Appels audio WebRTC (feat:7) ----------
+    // Appareils d'un contact (annuaire frais) + verdict appels,
+    // pour le bouton appel : canCall, Android trop ancien…
+    async function contactCallInfo(pseudo) {
+      var resolved = await resolveDestination(pseudo, true);
+      if (resolved.entry == null) {
+        return { pseudo: resolved.pseudo, exists: false,
+          devices: [], support: callSupportForDevices([]) };
+      }
+      await acceptResolvedKey(pseudo, resolved, false);
+      var devices = devicesFromEntry(resolved.entry).map(function (d) {
+        return { id: d.id, feat: d.feat, name: d.name || '',
+          calls: d.calls === true, platform: d.platform || '',
+          sdk: d.sdk || 0, os: d.os || '', seen: d.seen || 0 };
+      });
+      return { pseudo: resolved.pseudo, exists: true,
+        devices: devices, support: callSupportForDevices(devices) };
+    }
+    // Signalisation d'appel chiffrée E2E dans inbox/<contact>
+    // (texte \u0001CALL1|{...}, ctl:"call", jamais affiché, pas
+    // de copie de synchro vers mes autres appareils).
+    // Ciblage strict : offer -> appareils feat>=7 ET calls ;
+    // answer/decline/end/busy -> l'appareil targetDev (celui
+    // qui a envoyé l'offre / répondu) s'il est feat>=7, sinon
+    // les appareils compatibles appels. Jamais d'envoi vers un
+    // appareil feat<7 : il afficherait le texte de contrôle.
+    async function sendCallSignal(to, signal, targetDev) {
+      return withPriority(function () {
+        return sendCallSignalInternal(to, signal, targetDev);
+      });
+    }
+    async function sendCallSignalInternal(to, signal, targetDev) {
+      signal = signal || {};
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      var ts = signal.ts || Date.now();
+      var text = buildCallSignal({
+        id: signal.id, kind: signal.kind, sdp: signal.sdp,
+        ts: ts, fromDev: deviceId()
+      });
+      await assertOwnIdentityCurrent(true);
+      var recipient = await resolveRecipient(to, true);
+      var dest = recipient.dest;
+      if (dest === me) {
+        throw WifiError('Tu ne peux pas t\'appeler toi-même.');
+      }
+      if (signal.kind === 'offer' && isBlocked(dest)) {
+        throw WifiError('Tu as bloqué ' + displayId(dest)
+          + '. Débloque cette personne dans Amis pour l\'appeler.');
+      }
+      var targets = [];
+      if (targetDev) {
+        targets = recipient.devices.filter(function (d) {
+          return d.id === targetDev && d.feat >= CALL_FEAT;
+        });
+      }
+      if (!targets.length) {
+        targets = recipient.devices.filter(function (d) {
+          return d.feat >= CALL_FEAT && d.calls === true;
+        });
+      }
+      if (!targets.length) {
+        throw WifiError(displayId(to)
+          + ' n\'a aucun appareil compatible avec les appels audio.');
+      }
+      var envelopes = [];
+      for (var i = 0; i < targets.length; i++) {
+        var envId = newEnvelopeId();
+        var sealed = await seal(text, targets[i].pub,
+          identity().priv, aad(me, dest, envId, ts));
+        envelopes.push(envelope(envId, me, dest, ts, targets[i].id,
+          deviceId(), 'call', sealed));
+      }
+      await putEnvelopes(dest, envelopes,
+        'La boîte de ' + displayId(to) + ' est pleine de messages non lus. Demande-lui d\'ouvrir Pixel Messages, puis réessaie l\'appel.',
+        null, true, true);
+      // Appeler quelqu'un = contact accepté (comme lui écrire).
+      if (signal.kind === 'offer') acceptLocal(dest);
+      return { dest: dest,
+        devices: targets.map(function (d) { return d.id; }) };
+    }
+
     // ---------- Médias chiffrés MEDIA1 (miroir de Wifi.java) ----------
 
     // Envoie un média (octets déjà compressés) : morceaux chiffrés
@@ -2886,6 +3216,7 @@ var devices = devicesFromEntry(entry);
           var fromDev = m.fromDev || '';
           var isControl = m.ctl === 'seen';
           var isSync = m.ctl === 'sync';
+          var isCall = m.ctl === 'call';
           // Copie pour un autre de mes appareils : ne pas
           // toucher, ne pas acquitter.
           if (dev && dev !== myDev) continue;
@@ -2939,7 +3270,7 @@ var devices = devicesFromEntry(entry);
                       kcIds0.push(m.id);
                       saveJson('pm_unreadable_kc', kcIds0.slice(-100));
                     }
-                    if (isControl || isSync) {
+                    if (isControl || isSync || isCall) {
                       seenSet[seenKey] = true; seenChanged = true;
                     }
                     continue;
@@ -3012,8 +3343,41 @@ var devices = devicesFromEntry(entry);
                 applyMsgSync(JSON.parse(text.substring(10)));
               } else {
                 var knownSender = isAcceptedSender(m.from);
+                var callSignal = parseCallSignal(text);
                 var seenReceipt = parseSeen(text);
-                if (seenReceipt && !knownSender) {
+                if (callSignal) {
+                  // Appel (feat:7) : jamais affiché, aucune
+                  // discussion créée, mis en file pour l'UI
+                  // (même hors discussion) seulement si
+                  // l'expéditeur est connu (ami ou contact
+                  // accepté, comme Android senderClass == 0) :
+                  // un inconnu ne fait jamais sonner, et un
+                  // bloqué non plus (déjà jeté plus haut sans
+                  // déchiffrement, revérifié ici par sécurité,
+                  // alias compris). Silence total : aucun
+                  // decline/busy renvoyé à l'inconnu/bloqué.
+                  // Offre expirée (> 60 s) ou datée trop loin
+                  // dans le futur (horloge fausse) : ignorée.
+                  if (!callSignal.invalid && !fromMe
+                      && knownSender
+                      && !isBlocked(m.from)
+                      && !isBlocked(threadPseudo)) {
+                    var callAge = Date.now() - callSignal.ts;
+                    var expired = callSignal.kind === 'offer'
+                      && (callAge > CALL_OFFER_TTL_MS
+                        || callAge < -5 * 60 * 1000);
+                    if (!expired) {
+                      callSignals.push({
+                        from: threadPseudo,
+                        fromRaw: m.from,
+                        fromDev: fromDev || callSignal.fromDev || '',
+                        date: m.date,
+                        known: knownSender,
+                        signal: callSignal
+                      });
+                    }
+                  }
+                } else if (seenReceipt && !knownSender) {
                   // Vu d'un inconnu : jamais affiche, jamais de
                   // discussion creee pour un accuse.
                 } else if (seenReceipt) {
@@ -3089,10 +3453,10 @@ var devices = devicesFromEntry(entry);
                 kcIds.push(m.id);
                 saveJson('pm_unreadable_kc', kcIds.slice(-100));
               }
-              processed = isControl || isSync;
+              processed = isControl || isSync || isCall;
             } else if (e.name === 'WifiError') {
               processed = false; // réseau/annuaire : réessai
-            } else if (isControl || isSync) {
+            } else if (isControl || isSync || isCall) {
               // Accusé/synchro illisible : jeté et acquitté en
               // silence, jamais de bulle ni de réponse.
               processed = true;
@@ -3621,7 +3985,11 @@ var devices = devicesFromEntry(entry);
       putDevices(entry, [{
         id: 'admin-created', pub: pair.pub, feat: FEAT,
         name: 'En attente de connexion',
-        added: Date.now(), seen: Date.now()
+        added: Date.now(), seen: Date.now(),
+        // Appareil fictif en attente de la vraie connexion :
+        // pas d'appels tant que la personne ne s'est pas
+        // connectée sur un vrai appareil.
+        calls: false, sdk: 0
       }]);
       if (migrationUnknown) await putPrimaryJson('dir/' + pseudo, entry);
       else await putJson('dir/' + pseudo, entry, true);
@@ -4259,7 +4627,7 @@ async function publishStory(kindOrOpts, mime, data, dur, onProgress, visibility)
         canonical = resolved.pseudo;
         if (isBlocked(canonical)) continue;
         devices = devicesFromEntry(resolved.entry)
-          .filter(function (d) { return (d.feat || 0) >= FEAT; });
+          .filter(function (d) { return (d.feat || 0) >= STORY_FEAT; });
       } catch (e) { continue; } // introuvable/clé changée : ignoré
     }
     if (!devices || !devices.length) continue;
@@ -4724,7 +5092,12 @@ async function deleteStory(itemOrId) {
       blockedUsers: blockedUsers,
       isBlocked: isBlocked,
       messageRequestStateFor: messageRequestStateFor,
-      drainMessageRequestPrompts: drainMessageRequestPrompts
+      drainMessageRequestPrompts: drainMessageRequestPrompts,
+      sendCallSignal: sendCallSignal,
+      drainCallSignals: drainCallSignals,
+      contactCallInfo: contactCallInfo,
+      myCallCaps: myCallCaps,
+      isAcceptedSender: isAcceptedSender
     };
   }
 
@@ -4755,6 +5128,12 @@ async function deleteStory(itemOrId) {
     MSG_REQUEST_MAX: MSG_REQUEST_MAX,
     parseMediaManifest: parseMediaManifest,
     parseSeen: parseSeen,
+    parseCallSignal: parseCallSignal,
+    buildCallSignal: buildCallSignal,
+    detectCallCaps: detectCallCaps,
+    callSupportForDevices: callSupportForDevices,
+    CALL_FEAT: CALL_FEAT,
+    CALL_OFFER_TTL_MS: CALL_OFFER_TTL_MS,
     cleanDisplayName: cleanDisplayName,
     cleanAvatar: cleanAvatar,
     FEAT: FEAT,
