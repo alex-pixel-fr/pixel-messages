@@ -3258,7 +3258,8 @@ client.markSent(openPseudo, id);
   }
 
   // Vocal : MediaRecorder si le navigateur le permet (Safari iPhone
-  // récent : MP4/AAC). 60 s max, envoi au format du navigateur.
+  // récent : MP4/AAC). 60 s max, envoi en AAC universel
+  // (transcodage si le navigateur enregistre en WebM/Opus).
   // Geste demandé : appui long sur le micro = enregistrement avec
   // compteur, relâcher = envoi, glisser vers le haut pendant
   // l'appui = annulation (retour visuel + indice). Repli tap :
@@ -3316,6 +3317,154 @@ client.markSent(openPseudo, id);
     if (recordStream) {
       recordStream.getTracks().forEach(function (t) { t.stop(); });
       recordStream = null;
+    }
+  }
+  // ---------- Vocal universel AAC (emission) ----------
+  // Meme format partout : AAC-LC, lu par Android 4.4.4 et 17
+  // (MediaPlayer), Safari iPhone et Chrome/Electron. Deja
+  // MP4/AAC (Safari) ou AAC-ADTS : inchange. Sinon (WebM/Opus
+  // Chrome/Electron, Ogg/Opus...) : decodeAudioData -> mono
+  // 22050 Hz -> WebCodecs AudioEncoder 'mp4a.40.2' ~32 kbps ->
+  // trames ADTS (.aac). Repli si WebCodecs/AAC indisponible :
+  // WAV PCM 8 bits mono si il tient dans 240 Ko. Dernier repli
+  // (ou tout echec) : l'original, jamais de vocal perdu ni
+  // d'envoi bloque.
+  var VOICE_AAC_RATE = 22050;
+  var VOICE_AAC_BITRATE = 32000;
+  async function decodeVoiceMono(bytes, targetRate) {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) throw new Error('AudioContext absent');
+    var ctx = new AC();
+    var audioBuf;
+    try {
+      // Copie : decodeAudioData detache le buffer passe.
+      audioBuf = await ctx.decodeAudioData(
+        bytes.buffer.slice(bytes.byteOffset,
+          bytes.byteOffset + bytes.byteLength));
+    } finally {
+      if (ctx.close) ctx.close().catch(function () {});
+    }
+    var duration = audioBuf.duration;
+    if (!(duration > 0)) throw new Error('vocal decode vide');
+    // Mono + reechantillonnage : OfflineAudioContext (mixage
+    // navigateur), repli interpolation lineaire (crypto.js).
+    if (typeof OfflineAudioContext !== 'undefined') {
+      try {
+        var frames = Math.max(1, Math.ceil(duration * targetRate));
+        var offline = new OfflineAudioContext(1, frames, targetRate);
+        var src = offline.createBufferSource();
+        src.buffer = audioBuf;
+        src.connect(offline.destination);
+        src.start();
+        var rendered = await offline.startRendering();
+        return { samples: rendered.getChannelData(0),
+          sampleRate: targetRate, duration: duration };
+      } catch (e) { /* repli manuel ci-dessous */ }
+    }
+    var mono = new Float32Array(audioBuf.length);
+    for (var c = 0; c < audioBuf.numberOfChannels; c++) {
+      var ch = audioBuf.getChannelData(c);
+      for (var i = 0; i < ch.length; i++) mono[i] += ch[i];
+    }
+    var n = Math.max(1, audioBuf.numberOfChannels);
+    for (var j = 0; j < mono.length; j++) mono[j] /= n;
+    return { samples: PM.resampleMono(mono, audioBuf.sampleRate,
+        targetRate),
+      sampleRate: targetRate, duration: duration };
+  }
+  async function encodeVoiceAacAdts(samples, sampleRate) {
+    if (typeof AudioEncoder === 'undefined'
+        || typeof AudioData === 'undefined') {
+      throw new Error('WebCodecs absent');
+    }
+    var config = { codec: 'mp4a.40.2', sampleRate: sampleRate,
+      numberOfChannels: 1, bitrate: VOICE_AAC_BITRATE };
+    if (AudioEncoder.isConfigSupported) {
+      var support = await AudioEncoder.isConfigSupported(config);
+      if (!support || !support.supported) {
+        throw new Error('AAC WebCodecs non supporte');
+      }
+      if (support.config) config = support.config;
+    }
+    var parts = [];
+    var total = 0;
+    var encodeError = null;
+    var encoder = new AudioEncoder({
+      output: function (chunk) {
+        try {
+          var frame = new Uint8Array(chunk.byteLength);
+          chunk.copyTo(frame);
+          var adts = PM.adtsFrame(frame, sampleRate, 1);
+          parts.push(adts);
+          total += adts.length;
+        } catch (e) { encodeError = encodeError || e; }
+      },
+      error: function (e) { encodeError = encodeError || e; }
+    });
+    try {
+      encoder.configure(config);
+      // Trames AAC-LC = 1024 echantillons ; dernier bloc complete
+      // par des zeros. Format 'f32-planar' mono.
+      var FRAME = 1024;
+      for (var off = 0; off < samples.length; off += FRAME) {
+        var block = new Float32Array(FRAME);
+        block.set(samples.subarray(off,
+          Math.min(samples.length, off + FRAME)));
+        var data = new AudioData({
+          format: 'f32-planar', sampleRate: sampleRate,
+          numberOfFrames: FRAME, numberOfChannels: 1,
+          timestamp: Math.round(off / sampleRate * 1000000),
+          data: block
+        });
+        encoder.encode(data);
+        data.close();
+        if (encodeError) throw encodeError;
+      }
+      await encoder.flush();
+    } finally {
+      try { encoder.close(); } catch (e) {}
+    }
+    if (encodeError) throw encodeError;
+    if (!parts.length || total < 100) {
+      throw new Error('encodage AAC vide');
+    }
+    var out = new Uint8Array(total);
+    var pos = 0;
+    parts.forEach(function (p) { out.set(p, pos); pos += p.length; });
+    return out;
+  }
+  async function transcodeVoiceUniversal(bytes) {
+    if (!PM.needsVoiceTranscode(bytes)) return bytes;
+    try {
+      var decoded = await decodeVoiceMono(bytes, VOICE_AAC_RATE);
+      try {
+        var aac = await encodeVoiceAacAdts(decoded.samples,
+          VOICE_AAC_RATE);
+        if (aac.length <= PM.MEDIA_MAX_BYTES) return aac;
+        throw new Error('AAC transcode trop gros');
+      } catch (aacError) {
+        // Repli WAV 8 bits mono, frequence adaptee a 240 Ko.
+        var wavRate = PM.wav8SampleRateFor(decoded.duration,
+          PM.MEDIA_MAX_BYTES);
+        if (wavRate) {
+          var wavSamples = wavRate === VOICE_AAC_RATE
+            ? decoded.samples
+            : PM.resampleMono(decoded.samples, VOICE_AAC_RATE,
+              wavRate);
+          var wav = PM.encodeWav8(wavSamples, wavRate);
+          if (wav.length <= PM.MEDIA_MAX_BYTES) return wav;
+        }
+        throw aacError;
+      }
+    } catch (e) {
+      // Jamais bloquer l'envoi : original (les Android a jour
+      // savent transcoder a la reception les anciens formats).
+      if (window.console && console.warn) {
+        console.warn('Transcodage vocal AAC impossible, envoi '
+          + 'au format original (' + PM.sniffVoiceFormat(bytes)
+          + ') :', e && e.message);
+      }
+      return bytes;
     }
   }
   async function startRecording(mode) {
@@ -3381,10 +3530,16 @@ client.markSent(openPseudo, id);
       stopRecordUi();
       if (cancelled) return;
       if (blob.size < 100) return toast('Vocal trop court.');
-      if (blob.size > PM.MEDIA_MAX_BYTES) {
+      var bytes = new Uint8Array(await blob.arrayBuffer());
+      // Format universel : AAC partout. Safari enregistre deja
+      // en MP4/AAC (garde tel quel) ; Chrome/Electron en
+      // WebM/Opus, illisible sur Android : transcodage AAC-ADTS
+      // (repli WAV 8 bits, puis original) avant envoi. La borne
+      // 240 Ko s'applique au fichier finalement envoye.
+      bytes = await transcodeVoiceUniversal(bytes);
+      if (bytes.length > PM.MEDIA_MAX_BYTES) {
         return toast('Vocal trop long (240 Ko max, environ 60 secondes).');
       }
-      var bytes = new Uint8Array(await blob.arrayBuffer());
       doSendMedia('voice', bytes, dur);
     };
     recordStart = Date.now();

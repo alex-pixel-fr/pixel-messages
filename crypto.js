@@ -751,10 +751,152 @@
     if (bytes.length > 4 && bytes[0] === 0x1a && bytes[1] === 0x45
         && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'audio/webm';
     if (starts('OggS')) return 'audio/ogg';
+    // AAC brut ADTS (vocaux transcodes web/PC) AVANT le test MP3 :
+    // sync 0xFFF et couche 00, sinon confondu avec du MP3.
+    if (isAdtsHeader(bytes)) return 'audio/aac';
     if (starts('ID3') || (bytes.length > 1 && bytes[0] === 0xff
         && (bytes[1] & 0xe0) === 0xe0)) return 'audio/mpeg';
     if (starts('RIFF') && starts('WAVE', 8)) return 'audio/wav';
     return kind === 'photo' ? 'image/jpeg' : 'audio/mp4';
+  }
+
+  // ---------- Vocal universel (AAC) ----------
+  // Format d'emission commun web/PC/iOS/Android : AAC-LC. Safari
+  // enregistre deja en MP4/AAC (garde tel quel) ; Chrome/Electron
+  // enregistrent en WebM/Opus, illisible par MediaPlayer Android
+  // (4.4.4 comme 17) : app.js transcode alors en AAC-ADTS (.aac)
+  // via WebCodecs, repli WAV 8 bits, repli original en dernier
+  // recours. Fonctions pures ici, testees par
+  // tests/test-voice-universal.js.
+  var AAC_SAMPLE_RATES = [96000, 88200, 64000, 48000, 44100, 32000,
+    24000, 22050, 16000, 12000, 11025, 8000, 7350];
+  function adtsSampleRateIndex(sampleRate) {
+    return AAC_SAMPLE_RATES.indexOf(sampleRate);
+  }
+  // En-tete ADTS plausible : sync 12 bits, couche toujours 00,
+  // index de frequence valide (0-12), longueur de trame >= 7.
+  function isAdtsHeader(bytes) {
+    if (!bytes || bytes.length < 7) return false;
+    if (bytes[0] !== 0xff || (bytes[1] & 0xf0) !== 0xf0) return false;
+    if (((bytes[1] >> 1) & 0x03) !== 0) return false; // couche != 00 = MP3
+    var sfIndex = (bytes[2] >> 2) & 0x0f;
+    if (sfIndex >= AAC_SAMPLE_RATES.length) return false;
+    var frameLength = ((bytes[3] & 0x03) << 11) | (bytes[4] << 3)
+      | ((bytes[5] >> 5) & 0x07);
+    return frameLength >= 7;
+  }
+  // Format vocal devine depuis l'en-tete : 'aac' (ADTS), 'mp4'
+  // (conteneur ftyp, AAC Safari/Android), 'webm', 'ogg', 'amr',
+  // 'wav', 'mp3' ou 'unknown'.
+  function sniffVoiceFormat(bytes) {
+    if (!bytes || !bytes.length) return 'unknown';
+    function starts(sig, off) {
+      off = off || 0;
+      for (var i = 0; i < sig.length; i++) {
+        if (bytes[off + i] !== sig.charCodeAt(i)) return false;
+      }
+      return true;
+    }
+    if (starts('#!AMR')) return 'amr';
+    if (starts('ftyp', 4)) return 'mp4';
+    if (bytes.length > 3 && bytes[0] === 0x1a && bytes[1] === 0x45
+        && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'webm';
+    if (starts('OggS')) return 'ogg';
+    if (starts('RIFF') && starts('WAVE', 8)) return 'wav';
+    if (isAdtsHeader(bytes)) return 'aac';
+    if (starts('ID3') || (bytes.length > 1 && bytes[0] === 0xff
+        && (bytes[1] & 0xe0) === 0xe0)) return 'mp3';
+    return 'unknown';
+  }
+  // Deja universel (AAC en conteneur MP4 ou brut ADTS) : ne pas
+  // transcoder. Tout le reste (WebM/Opus, Ogg/Opus, AMR, WAV,
+  // MP3, inconnu) doit etre transcode en AAC avant envoi.
+  function needsVoiceTranscode(bytes) {
+    var fmt = sniffVoiceFormat(bytes);
+    return fmt !== 'mp4' && fmt !== 'aac';
+  }
+  // Encapsule une trame AAC-LC brute (sortie WebCodecs
+  // 'mp4a.40.2') en trame ADTS de 7 octets d'en-tete : sync,
+  // profil LC (AudioObjectType 2 -> champ 1), index frequence,
+  // canaux, longueur totale, buffer fullness 0x7FF (VBR).
+  function adtsFrame(frame, sampleRate, channels) {
+    var sfIndex = adtsSampleRateIndex(sampleRate);
+    if (sfIndex < 0) throw new Error('frequence AAC non supportee: '
+      + sampleRate);
+    if (!(channels >= 1 && channels <= 7)) {
+      throw new Error('canaux AAC invalides: ' + channels);
+    }
+    var frameLength = 7 + frame.length;
+    if (frameLength > 0x1fff) throw new Error('trame AAC trop longue');
+    var out = new Uint8Array(frameLength);
+    out[0] = 0xff;
+    out[1] = 0xf1; // sync + MPEG-4 + couche 00 + pas de CRC
+    out[2] = (1 << 6) | (sfIndex << 2) | ((channels >> 2) & 0x01);
+    out[3] = ((channels & 0x03) << 6) | ((frameLength >> 11) & 0x03);
+    out[4] = (frameLength >> 3) & 0xff;
+    out[5] = ((frameLength & 0x07) << 5) | 0x1f;
+    out[6] = 0xfc; // fullness VBR (suite) + 0 bloc brut supplementaire
+    out.set(frame, 7);
+    return out;
+  }
+  // Repli sans WebCodecs : WAV PCM 8 bits mono (lu par Android
+  // 4.4.4/17, Safari, Chrome). samples = flottants -1..1.
+  function encodeWav8(samples, sampleRate) {
+    var out = new Uint8Array(44 + samples.length);
+    var view = new DataView(out.buffer);
+    function writeStr(off, str) {
+      for (var i = 0; i < str.length; i++) {
+        view.setUint8(off + i, str.charCodeAt(i));
+      }
+    }
+    writeStr(0, 'RIFF');
+    view.setUint32(4, 36 + samples.length, true);
+    writeStr(8, 'WAVE');
+    writeStr(12, 'fmt ');
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true); // PCM
+    view.setUint16(22, 1, true); // mono
+    view.setUint32(24, sampleRate, true);
+    view.setUint32(28, sampleRate, true); // octets/s (8 bits mono)
+    view.setUint16(32, 1, true); // bloc alignement
+    view.setUint16(34, 8, true); // bits par echantillon
+    writeStr(36, 'data');
+    view.setUint32(40, samples.length, true);
+    for (var j = 0; j < samples.length; j++) {
+      var v = Math.max(-1, Math.min(1, samples[j] || 0));
+      out[44 + j] = Math.round(128 + v * 127);
+    }
+    return out;
+  }
+  // Frequence WAV 8 bits la plus haute tenant dans maxBytes pour
+  // durationSec secondes (16000/11025/8000), 0 si impossible
+  // (a 8000 Hz, 240 Ko ~= 30 s max : au-dela, garder l'original).
+  function wav8SampleRateFor(durationSec, maxBytes) {
+    if (!(durationSec > 0) || !(maxBytes > 44)) return 0;
+    var rates = [16000, 11025, 8000];
+    for (var i = 0; i < rates.length; i++) {
+      if (44 + Math.ceil(durationSec * rates[i]) <= maxBytes) {
+        return rates[i];
+      }
+    }
+    return 0;
+  }
+  // Reechantillonnage mono par interpolation lineaire (repli si
+  // OfflineAudioContext indisponible, et tests).
+  function resampleMono(samples, fromRate, toRate) {
+    if (fromRate === toRate) return Float32Array.from(samples);
+    var outLen = Math.max(1,
+      Math.round(samples.length * toRate / fromRate));
+    var out = new Float32Array(outLen);
+    var ratio = fromRate / toRate;
+    for (var i = 0; i < outLen; i++) {
+      var pos = i * ratio;
+      var i0 = Math.floor(pos);
+      var i1 = Math.min(samples.length - 1, i0 + 1);
+      var frac = pos - i0;
+      out[i] = samples[i0] * (1 - frac) + samples[i1] * frac;
+    }
+    return out;
   }
   function mediaDataUrl(kind, bytes) {
     return 'data:' + sniffMime(kind, bytes) + ';base64,' + b64(bytes);
@@ -5234,6 +5376,15 @@ async function deleteStory(itemOrId) {
     AVATAR_MAX_B64: AVATAR_MAX_B64,
     mediaPreview: mediaPreview,
     mediaDataUrl: mediaDataUrl,
+    sniffMime: sniffMime,
+    sniffVoiceFormat: sniffVoiceFormat,
+    needsVoiceTranscode: needsVoiceTranscode,
+    isAdtsHeader: isAdtsHeader,
+    adtsSampleRateIndex: adtsSampleRateIndex,
+    adtsFrame: adtsFrame,
+    encodeWav8: encodeWav8,
+    wav8SampleRateFor: wav8SampleRateFor,
+    resampleMono: resampleMono,
     dataUrlBytes: dataUrlBytes,
     _crypto: {
       generateKeyPair: generateKeyPair, seal: seal, open: open,
