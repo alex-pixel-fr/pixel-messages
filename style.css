@@ -514,3 +514,30 @@ button.link {
   .amis-menu-row, .msg-request { border-color: #2a2b2e; }
   .msg-request-bubble { background: #2a2b2e; color: #e3e3e3; }
 }
+
+/* Rognage photo de profil : rond deplaçable/zoom, pas de crop auto. */
+#avatarCropOverlay {
+  position: fixed; inset: 0; z-index: 60; background: rgba(0,0,0,.72);
+  display: flex; align-items: center; justify-content: center;
+  padding: 16px; box-sizing: border-box;
+}
+#avatarCropCard {
+  background: var(--surface, #fff); color: var(--text, #111);
+  border-radius: 28px; padding: 20px; width: min(92vw, 420px);
+  box-sizing: border-box; text-align: center;
+}
+#avatarCropCard h2 { margin: 0 0 6px; }
+#avatarCropCanvas {
+  width: min(82vw, 360px); height: min(82vw, 360px);
+  border-radius: 18px; touch-action: none; cursor: grab;
+  background: #111;
+}
+#avatarCropCanvas:active { cursor: grabbing; }
+.avatar-crop-zoom { display: block; margin-top: 12px; text-align: left; }
+.avatar-crop-zoom input { width: 100%; }
+.avatar-crop-actions {
+  display: flex; gap: 12px; justify-content: flex-end; margin-top: 14px;
+}
+@media (prefers-color-scheme: dark) {
+  #avatarCropCard { background: #211f26; color: #e6e0e9; }
+}

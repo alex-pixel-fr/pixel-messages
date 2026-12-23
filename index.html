@@ -257,8 +257,8 @@
       mettre ou la changer, ou « Supprimer la photo de profil »
       pour l'enlever. Ton nom et ta photo sont visibles par les
       personnes qui connaissent ton pseudo (discussions, amis,
-      stories). La photo est réduite en petite vignette carrée
-      avant l'envoi.</p>
+      stories). Tu déplaceras la photo et zoomeras : la partie
+      dans le rond deviendra ta photo de profil.</p>
     </div>
     <div class="card" id="phoneCard">
       <h2>Mon numéro de téléphone</h2>
@@ -469,6 +469,22 @@
       <p class="hint">Ce nom s'affichera seulement sur cet appareil. La personne ne le verra pas. Laisse vide pour revenir à son nom de profil.</p>
       <button id="customNameSave" class="primary" type="button">Enregistrer</button>
       <button id="customNameCancel" class="link" type="button">Annuler</button>
+    </div>
+  </div>
+</div>
+
+
+<div id="avatarCropOverlay" class="hidden" role="dialog" aria-label="Rogner la photo de profil">
+  <div id="avatarCropCard">
+    <h2>Photo de profil</h2>
+    <p class="hint">Déplace la photo et zoome : la partie dans le rond sera ta photo de profil.</p>
+    <canvas id="avatarCropCanvas" width="640" height="640"></canvas>
+    <label class="avatar-crop-zoom">Zoom
+      <input id="avatarCropZoom" type="range" min="100" max="400" value="100">
+    </label>
+    <div class="avatar-crop-actions">
+      <button id="avatarCropCancel" class="link" type="button">Annuler</button>
+      <button id="avatarCropConfirm" class="primary" type="button">Valider</button>
     </div>
   </div>
 </div>

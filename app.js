@@ -1798,15 +1798,79 @@
     } catch (e) { toast(e.message); }
     busy(false);
   }
-  // Photo de profil : recadrage carré centré, 96x96, JPEG ~0,7,
-  // qualité (puis taille) baissée jusqu'à tenir en 20000 car. base64.
-  async function makeAvatarBase64(file) {
+  // Photo de profil : rognage manuel. L'utilisateur déplace la
+  // photo et zoome ; la partie dans le rond devient la photo
+  // (96x96, JPEG, qualité baissée jusqu'à 20000 car. base64).
+  // Aucun recadrage automatique centré n'est appliqué.
+  var avatarCrop = null;
+  function avatarCropClamp() {
+    if (!avatarCrop) return;
+    var c = avatarCrop;
+    var minScale = c.stage / Math.min(c.img.width, c.img.height);
+    c.scale = Math.max(minScale, Math.min(minScale * 4, c.scale));
+    var w = c.img.width * c.scale, h = c.img.height * c.scale;
+    var r = c.stage / 2;
+    // Le rond doit rester entièrement couvert par la photo.
+    c.x = Math.max(c.stage - r - w, Math.min(r, c.x));
+    c.y = Math.max(c.stage - r - h, Math.min(r, c.y));
+    // Bornes ci-dessus en coordonnées stage : centre du rond au
+    // centre du stage, rayon = stage/2 - marge. Recalcul exact :
+    var cx = c.stage / 2, cy = c.stage / 2, rad = c.stage / 2 - 24;
+    c.x = Math.max(cx + rad - w, Math.min(cx - rad, c.x));
+    c.y = Math.max(cy + rad - h, Math.min(cy - rad, c.y));
+    var zoom = $('avatarCropZoom');
+    if (zoom) zoom.value = String(Math.round(c.scale / minScale * 100));
+  }
+  function drawAvatarCrop() {
+    if (!avatarCrop) return;
+    avatarCropClamp();
+    var c = avatarCrop;
+    var canvas = $('avatarCropCanvas');
+    var ctx = canvas.getContext('2d');
+    var s = c.stage;
+    ctx.clearRect(0, 0, s, s);
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, s, s);
+    ctx.drawImage(c.img, c.x, c.y,
+      c.img.width * c.scale, c.img.height * c.scale);
+    var cx = s / 2, cy = s / 2, rad = s / 2 - 24;
+    // Assombrir tout ce qui est hors du rond.
+    ctx.beginPath();
+    ctx.rect(0, 0, s, s);
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2, true);
+    ctx.fillStyle = 'rgba(0,0,0,.62)';
+    ctx.fill('evenodd');
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 4;
+    ctx.stroke();
+  }
+  async function openAvatarCrop(file) {
     var img = await loadImageFile(file);
-    var w0 = img.width, h0 = img.height;
-    if (!w0 || !h0) throw new Error('image illisible');
-    var side = Math.min(w0, h0);
-    var sx = Math.round((w0 - side) / 2);
-    var sy = Math.round((h0 - side) / 2);
+    if (!img.width || !img.height) throw new Error('image illisible');
+    var stage = 640;
+    var minScale = stage / Math.min(img.width, img.height);
+    avatarCrop = {
+      img: img, stage: stage, scale: minScale,
+      x: (stage - img.width * minScale) / 2,
+      y: (stage - img.height * minScale) / 2,
+      pointers: {}, pinchDist: 0, pinchScale: minScale
+    };
+    $('avatarCropOverlay').classList.remove('hidden');
+    drawAvatarCrop();
+  }
+  function closeAvatarCrop() {
+    avatarCrop = null;
+    $('avatarCropOverlay').classList.add('hidden');
+  }
+  function makeAvatarBase64FromCrop() {
+    var c = avatarCrop;
+    if (!c) throw new Error('aucune photo');
+    var rad = c.stage / 2 - 24;
+    var sx = (c.stage / 2 - rad - c.x) / c.scale;
+    var sy = (c.stage / 2 - rad - c.y) / c.scale;
+    var side = (rad * 2) / c.scale;
     var attempts = [
       [96, 0.7], [96, 0.55], [96, 0.42], [96, 0.3],
       [72, 0.5], [64, 0.42], [48, 0.4]
@@ -1817,23 +1881,18 @@
       canvas.width = size;
       canvas.height = size;
       var ctx = canvas.getContext('2d');
-      ctx.fillStyle = '#ffffff'; // JPEG : pas de transparence
+      ctx.fillStyle = '#ffffff';
       ctx.fillRect(0, 0, size, size);
-      ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+      ctx.drawImage(c.img, sx, sy, side, side, 0, 0, size, size);
       var dataUrl = canvas.toDataURL('image/jpeg', attempts[i][1]);
       var b64 = dataUrl.substring(dataUrl.indexOf(',') + 1);
       if (b64.length <= PM.AVATAR_MAX_B64) return b64;
     }
     throw new Error('photo trop lourde même en vignette');
   }
-  async function doAvatarChosen(file) {
-    if (!file) return;
-    if (!client.hasIdentity()) {
-      return toast('Crée d\'abord ton pseudo, puis reviens ici.');
-    }
+  async function saveAvatarB64(b64) {
     busy(true);
     try {
-      var b64 = await makeAvatarBase64(file);
       await client.setAvatar(b64);
       renderMyProfile();
       toast('Photo de profil enregistrée.');
@@ -1848,6 +1907,106 @@
       }
     }
     busy(false);
+  }
+  async function doAvatarChosen(file) {
+    if (!file) return;
+    if (!client.hasIdentity()) {
+      return toast('Crée d\'abord ton pseudo, puis reviens ici.');
+    }
+    try {
+      await openAvatarCrop(file);
+    } catch (e) {
+      toast('Impossible d\'ouvrir cette photo (' + e.message + ').');
+    }
+  }
+  function initAvatarCrop() {
+    var canvas = $('avatarCropCanvas');
+    if (!canvas || canvas.dataset.ready) return;
+    canvas.dataset.ready = '1';
+    function pos(ev) {
+      var rect = canvas.getBoundingClientRect();
+      return {
+        x: (ev.clientX - rect.left) * avatarCrop.stage / rect.width,
+        y: (ev.clientY - rect.top) * avatarCrop.stage / rect.height
+      };
+    }
+    canvas.addEventListener('pointerdown', function (ev) {
+      if (!avatarCrop) return;
+      canvas.setPointerCapture(ev.pointerId);
+      avatarCrop.pointers[ev.pointerId] = pos(ev);
+      var pts = Object.keys(avatarCrop.pointers);
+      if (pts.length === 2) {
+        var a = avatarCrop.pointers[pts[0]];
+        var b = avatarCrop.pointers[pts[1]];
+        avatarCrop.pinchDist = Math.hypot(a.x - b.x, a.y - b.y);
+        avatarCrop.pinchScale = avatarCrop.scale;
+      }
+    });
+    canvas.addEventListener('pointermove', function (ev) {
+      if (!avatarCrop || !avatarCrop.pointers[ev.pointerId]) return;
+      var before = avatarCrop.pointers[ev.pointerId];
+      var now = pos(ev);
+      var pts = Object.keys(avatarCrop.pointers);
+      if (pts.length === 1) {
+        avatarCrop.x += now.x - before.x;
+        avatarCrop.y += now.y - before.y;
+      }
+      avatarCrop.pointers[ev.pointerId] = now;
+      if (pts.length === 2 && avatarCrop.pinchDist > 0) {
+        var a = avatarCrop.pointers[pts[0]];
+        var b = avatarCrop.pointers[pts[1]];
+        var dist = Math.hypot(a.x - b.x, a.y - b.y);
+        var cx = avatarCrop.stage / 2, cy = avatarCrop.stage / 2;
+        var old = avatarCrop.scale;
+        var minScale = avatarCrop.stage
+          / Math.min(avatarCrop.img.width, avatarCrop.img.height);
+        var next = Math.max(minScale, Math.min(minScale * 4,
+          avatarCrop.pinchScale * dist / avatarCrop.pinchDist));
+        avatarCrop.x = cx - (cx - avatarCrop.x) * next / old;
+        avatarCrop.y = cy - (cy - avatarCrop.y) * next / old;
+        avatarCrop.scale = next;
+      }
+      drawAvatarCrop();
+    });
+    function up(ev) {
+      if (avatarCrop) delete avatarCrop.pointers[ev.pointerId];
+    }
+    canvas.addEventListener('pointerup', up);
+    canvas.addEventListener('pointercancel', up);
+    canvas.addEventListener('wheel', function (ev) {
+      if (!avatarCrop) return;
+      ev.preventDefault();
+      var minScale = avatarCrop.stage
+        / Math.min(avatarCrop.img.width, avatarCrop.img.height);
+      var cx = avatarCrop.stage / 2, cy = avatarCrop.stage / 2;
+      var old = avatarCrop.scale;
+      var next = Math.max(minScale, Math.min(minScale * 4,
+        old * (ev.deltaY < 0 ? 1.08 : 0.92)));
+      avatarCrop.x = cx - (cx - avatarCrop.x) * next / old;
+      avatarCrop.y = cy - (cy - avatarCrop.y) * next / old;
+      avatarCrop.scale = next;
+      drawAvatarCrop();
+    }, { passive: false });
+    $('avatarCropZoom').addEventListener('input', function () {
+      if (!avatarCrop) return;
+      var minScale = avatarCrop.stage
+        / Math.min(avatarCrop.img.width, avatarCrop.img.height);
+      var cx = avatarCrop.stage / 2, cy = avatarCrop.stage / 2;
+      var old = avatarCrop.scale;
+      var next = minScale * Number(this.value) / 100;
+      avatarCrop.x = cx - (cx - avatarCrop.x) * next / old;
+      avatarCrop.y = cy - (cy - avatarCrop.y) * next / old;
+      avatarCrop.scale = next;
+      drawAvatarCrop();
+    });
+    $('avatarCropCancel').addEventListener('click', closeAvatarCrop);
+    $('avatarCropConfirm').addEventListener('click', function () {
+      var b64;
+      try { b64 = makeAvatarBase64FromCrop(); }
+      catch (e) { return toast(e.message); }
+      closeAvatarCrop();
+      saveAvatarB64(b64);
+    });
   }
   async function doRemoveAvatar() {
     busy(true);
@@ -2712,6 +2871,7 @@ client.markSent(openPseudo, id);
     doAvatarChosen(file);
   });
   $('removeAvatarBtn').addEventListener('click', doRemoveAvatar);
+  initAvatarCrop();
   $('notifBtn').addEventListener('click', requestNotifications);
   $('notifBellBtn').addEventListener('click', requestNotifications);
   $('installHintClose').addEventListener('click', function () {
