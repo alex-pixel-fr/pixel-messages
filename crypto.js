@@ -58,7 +58,7 @@
 //   version afficherait le texte de contrôle comme un message.
 // Chiffrement : RSA 2048, clé de session 64 octets chiffrée en
 // RSA PKCS#1 v1.5, AES-128-CBC, HMAC-SHA256, signature SHA256withRSA,
-// code secret en PBKDF2-HMAC-SHA256 (60 000 itérations).
+// mot de passe en PBKDF2-HMAC-SHA256 (60 000 itérations).
 // WebCrypto ne sait pas chiffrer en RSA PKCS#1 v1.5 (OAEP seulement) :
 // cette partie est faite ici en JS pur (BigInt + parsing DER), le
 // reste passe par WebCrypto. Aucune librairie externe, aucun CDN.
@@ -428,11 +428,28 @@
     if (isPhoneId(id)) return null;
     return validatePseudo(id);
   }
+  // Mot de passe Messages (création / changement) : lettres,
+  // chiffres et symboles, 8 caractères minimum. Les anciens
+  // comptes à code numérique gardent leur code actuel comme mot
+  // de passe à la connexion (même hash PBKDF2, aucun contrôle de
+  // format au login).
+  function validatePassword(password) {
+    if (!password || password.length < 8) {
+      return 'Le mot de passe doit faire au moins 8 caractères '
+        + '(lettres, chiffres et symboles acceptés).';
+    }
+    if (password.length > 128) {
+      return 'Le mot de passe doit faire 128 caractères maximum.';
+    }
+    return null;
+  }
+  // Ancien code numérique : conservé pour compatibilité des
+  // appels existants, plus utilisé par l'UI.
   function validateCode(code) {
     if (!code || code.length < 4 || code.length > 12) {
-      return 'Le code secret doit faire entre 4 et 12 chiffres (6 ou plus, c\'est mieux).';
+      return 'L\'ancien code secret doit faire entre 4 et 12 chiffres (6 ou plus, c\'est mieux).';
     }
-    if (!/^[0-9]+$/.test(code)) return 'Le code secret : chiffres uniquement.';
+    if (!/^[0-9]+$/.test(code)) return 'L\'ancien code secret : chiffres uniquement.';
     return null;
   }
 
@@ -704,7 +721,7 @@
           if (a.createdDuringMigration && b.hash
               && (!b.created || !a.created || b.created < a.created
                 || (a.test && !b.test))) return legacy;
-          ['name','avatar','phone','phoneHash','phoneShow','salt','hash','iter','created','pub','test','testExpiresAt','movedFrom'].forEach(function (f) {
+          ['name','avatar','phone','phoneHash','phoneShow','salt','hash','iter','created','pub','test','testExpiresAt','movedFrom','pixelAccount','pixelAccountPseudo'].forEach(function (f) {
             if (a[f] == null && b[f] != null) a[f] = b[f];
           });
           var devs = {}, merged = [];
@@ -881,6 +898,9 @@
       };
       if (profile.name) entry.name = profile.name;
       if (profile.avatar) entry.avatar = profile.avatar;
+      if (storage.get('pm_pixel_account') === '1') {
+        entry.pixelAccount = true;
+      }
       if (testExp > Date.now()) {
         entry.test = true;
         entry.testExpiresAt = testExp;
@@ -1031,10 +1051,11 @@ function identity() { return loadJson('pm_identity', null); }
       if (movedTo && movedTo !== me) {
         var e1 = WifiError('Ton pseudo a changé pour @' + movedTo
           + '. Déconnecte-toi puis reconnecte-toi ici avec @'
-          + movedTo + ' et ton code secret : rien n\'a été envoyé.');
+          + movedTo + ' et ton mot de passe : rien n\'a été envoyé.');
         e1.identityStale = true;
         throw e1;
       }
+      rememberPixelAccount(!!entry.pixelAccount);
       var devices = devicesFromEntry(entry);
       var mine = identity() && findDevice(devices, deviceId(), identity().pub);
       if (mine && identity().pub === mine.pub) {
@@ -1056,7 +1077,7 @@ function identity() { return loadJson('pm_identity', null); }
       } else {
         var e2 = WifiError('Cet appareil n\'est pas encore connecté à @'
           + me + '. Déconnecte-toi puis reconnecte-toi ici avec ton '
-          + 'code secret : cet appareil sera ajouté, les autres '
+          + 'mot de passe : cet appareil sera ajouté, les autres '
           + 'resteront connectés. Rien n\'a été envoyé, tes messages '
           + 'restent en attente.');
         e2.identityStale = true;
@@ -1309,6 +1330,98 @@ var missing = old.some(function (fp) {
       return olds.length ? olds[0] : from;
     }
 
+    // ---------- Compte Pixel lié (pixelAccount) ----------
+    // dir/<pseudo>.pixelAccount === true (champ public) : le
+    // compte Messages est lié au compte Pixel, la connexion et
+    // les vérifications demandent le mot de passe du compte
+    // Pixel, jamais le mot de passe Messages. Sans le flag :
+    // mot de passe Messages (ancien code numérique accepté tel
+    // quel), avec repli sur le mot de passe Pixel si le mot de
+    // passe Messages échoue ou si le hash est absent (compte
+    // lié pas encore flagué) ; succès = pose du flag.
+    // pixelAccountPseudo : pseudo du compte Pixel si le pseudo
+    // Messages a changé après la liaison (le namespace du
+    // compte Pixel reste dérivé de l'ancien pseudo).
+    function rememberPixelAccount(linked) {
+      if (linked) storage.set('pm_pixel_account', '1');
+      else clearKey('pm_pixel_account');
+    }
+    function pixelPasswordIncorrect() {
+      var e = WifiError('Mot de passe du compte Pixel incorrect.');
+      e.pixelPasswordIncorrect = true;
+      return e;
+    }
+    // Vérifie le mot de passe du compte Pixel @pseudo : namespace
+    // Mantle dérivé pseudo+mot de passe, check chiffré de
+    // l'entrée account (PBKDF2 120k, AES-CBC + HMAC, comme
+    // l'ancien adminVerify généralisé). Retourne true, ou lève
+    // pixelPasswordIncorrect / une erreur serveur distincte.
+    async function verifyPixelAccountPassword(pseudo, password) {
+      pseudo = normalizeIdentifier(pseudo);
+      if (!password) throw pixelPasswordIncorrect();
+      var nsHash = await sha256Hex('pixel-account-v1\n'
+        + pseudo + '\n' + password);
+      var ns = 'pixel-account-' + nsHash.slice(0, 32);
+      var resp;
+      try {
+        resp = await fetchFn('https://mantledb.sh/v2/' + ns + '/account',
+          { method: 'GET', headers: { 'Accept': 'application/json' } });
+      } catch (e) {
+        throw WifiError('Vérification impossible : serveur du compte Pixel injoignable. Réessaie.');
+      }
+      if (resp.status === 404) throw pixelPasswordIncorrect();
+      if (resp.status < 200 || resp.status >= 300) {
+        throw WifiError('Vérification impossible pour le moment. Réessaie.');
+      }
+      var entry = null;
+      try { entry = JSON.parse(await resp.text()); } catch (e2) {}
+      if (!entry || !entry.salt || !entry.check) {
+        throw pixelPasswordIncorrect();
+      }
+      var derived = await pbkdf2(password, unb64(entry.salt), 120000);
+      var blob = unb64(entry.check);
+      if (blob.length < 48) throw pixelPasswordIncorrect();
+      var iv = blob.subarray(0, 16);
+      var ct = blob.subarray(16, blob.length - 32);
+      var tag = blob.subarray(blob.length - 32);
+      var expected = await hmac(derived.subarray(16, 32),
+        concat([iv, ct]));
+      if (!constantTimeEquals(expected, tag)) {
+        throw pixelPasswordIncorrect();
+      }
+      var plain = await aesCbc(false, derived.subarray(0, 16), iv, ct);
+      if (fromUtf8(plain) !== 'pixel-account-v1') {
+        throw pixelPasswordIncorrect();
+      }
+      return true;
+    }
+    // true si le mot de passe Pixel est bon, false s'il est
+    // incorrect, lève si le serveur Pixel est injoignable (à ne
+    // pas confondre avec un mot de passe faux).
+    async function tryPixelAccountPassword(pseudo, password) {
+      try {
+        await verifyPixelAccountPassword(pseudo, password);
+        return true;
+      } catch (e) {
+        if (e && e.pixelPasswordIncorrect) return false;
+        throw e;
+      }
+    }
+    // Type de connexion pour l'UI : 'pixel' si le flag public est
+    // posé, 'code' si compte Messages seul, 'unknown' si le
+    // pseudo est introuvable ou la lecture échoue.
+    async function loginKind(identifier) {
+      try {
+        var id = normalizeIdentifier(identifier);
+        if (!id || validateIdentifier(id)) return 'unknown';
+        var resolved = await resolveDestination(id);
+        if (!resolved.entry || resolved.entry.removed) {
+          return 'unknown';
+        }
+        return resolved.entry.pixelAccount ? 'pixel' : 'code';
+      } catch (e) { return 'unknown'; }
+    }
+
     // displayName optionnel (40 car. max) ; feat:3 toujours écrit.
     // pseudo = @pseudo OU numéro (normalisé en chiffres
     // internationaux). options.showPhone : afficher le numéro
@@ -1340,12 +1453,14 @@ var missing = old.some(function (fp) {
         if (existing.aliasTo) {
           throw WifiError('Ce numéro est déjà lié au pseudo @'
             + normalizePseudo(existing.aliasTo)
-            + '. Connecte-toi avec ce pseudo ou ce numéro et ton code secret.');
+            + '. Connecte-toi avec ce pseudo ou ce numéro et ton mot de passe.');
         }
         throw WifiError((isPhoneId(pseudo)
-          ? 'Ce numéro est déjà utilisé. Connecte-toi avec ce numéro et ton code si c\'est le tien.'
-          : 'Le pseudo @' + pseudo + ' est déjà pris. Choisis-en un autre, ou connecte-toi avec ton code si c\'est le tien.'));
+          ? 'Ce numéro est déjà utilisé. Connecte-toi avec ce numéro et ton mot de passe si c\'est le tien.'
+          : 'Le pseudo @' + pseudo + ' est déjà pris. Choisis-en un autre, ou connecte-toi avec ton mot de passe si c\'est le tien.'));
       }
+      var pwErr = validatePassword(code);
+      if (pwErr) throw WifiError(pwErr);
       var pair = await generateKeyPair();
       var salt = randomBytes(16);
       var hash = await pbkdf2(code, salt, PBKDF2_ITERATIONS);
@@ -1381,6 +1496,7 @@ var missing = old.some(function (fp) {
       } catch (e) {}
       clearKey('pm_old_pseudo');
       clearKey('pm_old_pseudos');
+      rememberPixelAccount(false);
       saveIdentity(pseudo, pair);
       saveMyProfile(name, '');
       storage.set('pm_primary_pub', pair.pub);
@@ -1410,20 +1526,74 @@ var missing = old.some(function (fp) {
       if (entry.movedTo) {
         var resolved = await resolveDestination(pseudo);
         throw WifiError('Le pseudo @' + pseudo + ' a changé : connecte-toi '
-          + 'avec @' + resolved.pseudo + ' et ton code secret.');
+          + 'avec @' + resolved.pseudo + ' et ton mot de passe.');
       }
-      if (!entry.hash || !entry.salt) {
-        throw WifiError('Le compte @' + pseudo + ' est en cours de '
-          + 'migration vers le nouveau serveur : il n\'est pas '
-          + 'supprime. Sur un appareil deja connecte a ce compte, '
-          + 'ouvre Parametres > Changer mon code secret (meme code '
-          + 'accepte) pour reparer, puis reessaie ici.');
+      if (!code) {
+        throw WifiError(entry.pixelAccount
+          ? 'Entre le mot de passe de ton compte Pixel.'
+          : 'Entre ton mot de passe.');
       }
-      var actual = await pbkdf2(code, unb64(entry.salt || ''),
-        entry.iter || PBKDF2_ITERATIONS);
-      if (!constantTimeEquals(unb64(entry.hash || ''), actual)) {
-        throw WifiError('Code secret incorrect pour @' + pseudo + '.');
+      var pixelLinked = !!entry.pixelAccount;
+      if (pixelLinked) {
+        // Compte lié : mot de passe du compte Pixel uniquement,
+        // le mot de passe Messages (ancien code) est refusé.
+        try {
+          await verifyPixelAccountPassword(
+            entry.pixelAccountPseudo || pseudo, code);
+        } catch (ePix) {
+          if (ePix && ePix.pixelPasswordIncorrect) {
+            throw WifiError('Mot de passe du compte Pixel incorrect pour @'
+              + pseudo + '. Ce compte est lié à un compte Pixel : '
+              + 'connecte-toi avec le mot de passe de ton compte '
+              + 'Pixel, pas avec un ancien mot de passe Messages.');
+          }
+          throw ePix;
+        }
+      } else {
+        // Compte Messages seul : mot de passe Messages (ancien
+        // code numérique accepté tel quel). Si le hash est
+        // absent ou le mot de passe faux, repli sur le mot de
+        // passe Pixel (compte lié pas encore flagué) ; succès =
+        // connexion + pose du flag public pixelAccount.
+        var messagesOk = false;
+        if (entry.hash && entry.salt) {
+          var actual = await pbkdf2(code, unb64(entry.salt),
+            entry.iter || PBKDF2_ITERATIONS);
+          messagesOk = constantTimeEquals(unb64(entry.hash), actual);
+        }
+        if (!messagesOk) {
+          var pixelOk = false, pixelErr = null;
+          try {
+            pixelOk = await tryPixelAccountPassword(pseudo, code);
+          } catch (ePix2) { pixelErr = ePix2; }
+          if (pixelOk) {
+            entry.pixelAccount = true;
+            pixelLinked = true;
+          } else if (!entry.hash || !entry.salt) {
+            throw WifiError('Le compte @' + pseudo + ' est en cours de '
+              + 'migration vers le nouveau serveur : il n\'est pas '
+              + 'supprime. Sur un appareil deja connecte a ce compte, '
+              + 'ouvre Parametres > Changer mon mot de passe (meme mot '
+              + 'de passe accepte) pour reparer, puis reessaie ici.'
+              + (pixelErr
+                ? ' Si ce compte est lie a un compte Pixel, la '
+                  + 'verification du mot de passe Pixel est impossible '
+                  + 'pour le moment (serveur injoignable) : reessaie.'
+                : ' Si ce compte est lie a un compte Pixel, entre le '
+                  + 'mot de passe de ton compte Pixel.'));
+          } else if (pixelErr) {
+            throw WifiError('Mot de passe incorrect pour @' + pseudo
+              + '. Si ton compte est lié à un compte Pixel, la '
+              + 'vérification de son mot de passe est impossible pour '
+              + 'le moment (serveur injoignable) : réessaie.');
+          } else {
+            throw WifiError('Mot de passe incorrect pour @' + pseudo
+              + ' : ni le mot de passe Messages ni le mot de passe '
+              + 'du compte Pixel ne correspondent.');
+          }
+        }
       }
+      rememberPixelAccount(pixelLinked);
 var pair = await generateKeyPair();
       if (entry.adminCreated) {
         // Compte cree par l'admin : cle provisoire remplacee.
@@ -1477,8 +1647,10 @@ await pinDevices(pseudo, devices);
       return pseudo;
     }
 
-    // Vérifie le code actuel + que la clé locale est bien celle
-    // publiée pour mon pseudo. Retourne mon entrée dir.
+    // Vérifie le mot de passe actuel (compte Pixel si lié, sinon
+    // mot de passe Messages avec repli Pixel + pose du flag) +
+    // que la clé locale est bien celle publiée pour mon pseudo.
+    // Retourne mon entrée dir.
     async function verifyMyCode(code) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
@@ -1488,7 +1660,7 @@ await pinDevices(pseudo, devices);
           + (entry && entry.movedTo
             ? ' (il a changé pour @' + normalizePseudo(entry.movedTo) + ')'
             : '')
-          + '. Reconnecte-toi avec ton code secret.');
+          + '. Reconnecte-toi avec ton mot de passe.');
       }
 var mine = identity() && findDevice(
         devicesFromEntry(entry), deviceId(), identity().pub);
@@ -1500,14 +1672,48 @@ var mine = identity() && findDevice(
           await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry));
         } else {
           throw WifiError('Cet appareil n\'est pas connecté à @' + me
-            + '. Reconnecte-toi ici avec ton code secret pour '
+            + '. Reconnecte-toi ici avec ton mot de passe pour '
             + 'ajouter cet appareil.');
         }
       }
+      if (!code) {
+        throw WifiError(entry.pixelAccount
+          ? 'Entre le mot de passe de ton compte Pixel.'
+          : 'Entre ton mot de passe actuel.');
+      }
+      if (entry.pixelAccount) {
+        // Compte lié : mot de passe Pixel uniquement.
+        try {
+          await verifyPixelAccountPassword(
+            entry.pixelAccountPseudo || me, code);
+        } catch (ePix) {
+          if (ePix && ePix.pixelPasswordIncorrect) {
+            throw WifiError('Mot de passe du compte Pixel incorrect pour @'
+              + me + '. Ce compte est lié à un compte Pixel : entre '
+              + 'le mot de passe de ton compte Pixel, pas un ancien '
+              + 'mot de passe Messages.');
+          }
+          throw ePix;
+        }
+        rememberPixelAccount(true);
+        return entry;
+      }
       if (!entry.hash || !entry.salt) {
+        // Compte lié pas encore flagué ? Le mot de passe Pixel
+        // pose le flag sans créer de hash Messages.
+        var pixelOkNoHash = false;
+        try {
+          pixelOkNoHash = await tryPixelAccountPassword(me, code);
+        } catch (ePix2) { /* serveur Pixel injoignable : réparation ci-dessous */ }
+        if (pixelOkNoHash) {
+          entry.pixelAccount = true;
+          rememberPixelAccount(true);
+          await putPrimaryJson('dir/' + me, entry);
+          return entry;
+        }
         // Entree provisoire (migration, hash encore sur Mantle sature) :
         // cet appareil est deja connecte (cle locale = appareil publie),
-        // le code saisi devient le code verifie sur Cloudflare.
+        // le mot de passe saisi devient celui verifie sur Cloudflare.
         var rsalt = randomBytes(16);
         entry.salt = b64(rsalt);
         entry.hash = b64(await pbkdf2(code, rsalt, PBKDF2_ITERATIONS));
@@ -1516,20 +1722,52 @@ var mine = identity() && findDevice(
         await putPrimaryJson('dir/' + me, entry);
         return entry;
       }
-      var actual = await pbkdf2(code, unb64(entry.salt || ''),
+      var actual = await pbkdf2(code, unb64(entry.salt),
         entry.iter || PBKDF2_ITERATIONS);
-      if (!constantTimeEquals(unb64(entry.hash || ''), actual)) {
-        throw WifiError('Code secret actuel incorrect pour @' + me + '.');
+      if (!constantTimeEquals(unb64(entry.hash), actual)) {
+        // Repli compte Pixel pas encore flagué : succès = flag posé.
+        var pixelOk = false, pixelErr = null;
+        try {
+          pixelOk = await tryPixelAccountPassword(me, code);
+        } catch (ePix3) { pixelErr = ePix3; }
+        if (pixelOk) {
+          entry.pixelAccount = true;
+          rememberPixelAccount(true);
+          await putJson('dir/' + me, entry);
+          return entry;
+        }
+        throw WifiError('Mot de passe actuel incorrect pour @' + me
+          + (pixelErr
+            ? '. Si ton compte est lié à un compte Pixel, la '
+              + 'vérification de son mot de passe est impossible pour '
+              + 'le moment (serveur injoignable) : réessaie.'
+            : ' : ni le mot de passe Messages ni le mot de passe '
+              + 'du compte Pixel ne correspondent.'));
       }
+      rememberPixelAccount(false);
       return entry;
     }
 
-    // Change le code secret : ancien vérifié, nouveau sel + hash,
-    // clés/nom/avatar inchangés, feat:3.
+    // Change le mot de passe Messages : ancien vérifié, nouveau
+    // sel + hash, clés/nom/avatar inchangés, feat:3. Compte lié
+    // à un compte Pixel : refusé, le mot de passe se change dans
+    // le compte Pixel.
     async function changeCode(currentCode, newCode) {
-      var err = validateCode(newCode);
+      var err = validatePassword(newCode);
       if (err) throw WifiError(err);
+      var me = myPseudo();
+      if (!me) throw WifiError('Crée d\'abord ton pseudo.');
+      var current = await getJson('dir/' + me);
+      if (current && current.pixelAccount) {
+        throw WifiError('Ce compte est lié à un compte Pixel : le '
+          + 'mot de passe se change dans ton compte Pixel, pas ici.');
+      }
       var entry = await verifyMyCode(currentCode);
+      if (entry.pixelAccount) {
+        // Liaison découverte par le repli Pixel de verifyMyCode.
+        throw WifiError('Ce compte est lié à un compte Pixel : le '
+          + 'mot de passe se change dans ton compte Pixel, pas ici.');
+      }
       var salt = randomBytes(16);
       entry.salt = b64(salt);
       entry.hash = b64(await pbkdf2(newCode, salt, PBKDF2_ITERATIONS));
@@ -1539,7 +1777,7 @@ var mine = identity() && findDevice(
       await putJson('dir/' + myPseudo(), entry);
       var check = await getJson('dir/' + myPseudo());
 if (!check || check.hash !== entry.hash) {
-        throw WifiError('Le changement de code n\'a pas pu être confirmé sur le serveur. Réessaie.');
+        throw WifiError('Le changement de mot de passe n\'a pas pu être confirmé sur le serveur. Réessaie.');
       }
     }
 
@@ -1583,6 +1821,13 @@ if (!check || check.hash !== entry.hash) {
           feat: FEAT, movedFrom: me
         };
 putDevices(newEntry, devicesFromEntry(entry));
+        if (entry.pixelAccount) {
+          newEntry.pixelAccount = true;
+          // Le compte Pixel garde son pseudo d'origine : son
+          // namespace reste dérivé de celui-ci.
+          newEntry.pixelAccountPseudo =
+            entry.pixelAccountPseudo || me;
+        }
         if (entry.name) newEntry.name = entry.name;
         if (entry.avatar) newEntry.avatar = entry.avatar;
         if (entry.phoneHash) newEntry.phoneHash = entry.phoneHash;
@@ -1637,7 +1882,7 @@ saveAlias(me, newPseudo);
     // Déconnexion locale : efface pseudo, clés, nom/avatar
     // propres et ancien pseudo. Préserve l'historique
     // (pm_convs, pm_thread_*), les épinglages et les profils des
-    // contacts. Reconnexion possible avec @ + code secret (les
+    // contacts. Reconnexion possible avec @ + mot de passe (les
     // non-lus chiffrés pour l'ancienne clé seront illisibles,
     // comme toute reconnexion).
 function logout() {
@@ -1670,6 +1915,7 @@ function logout() {
         })();
       }
       clearKey('pm_identity');
+      clearKey('pm_pixel_account');
       clearKey('pm_my_profile');
       clearKey('pm_phone');
       clearKey('pm_phone_show');
@@ -1721,7 +1967,7 @@ function logout() {
       var entry = await assertOwnIdentityCurrent(true);
       if (entry == null) entry = await getJson('dir/' + me, true);
       if (entry == null) {
-        throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton code secret.');
+        throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton mot de passe.');
       }
       if (isPhoneId(me)) {
         if (phone !== me) {
@@ -1885,12 +2131,12 @@ if (!(parseInt(entry.feat, 10) >= FEAT)
       }
       cacheJson('dir/' + me, entry);
       if (entry == null) {
-        throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton code secret.');
+        throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton mot de passe.');
       }
       if (entry.movedTo) {
         throw WifiError('Ton pseudo a changé pour @'
           + normalizePseudo(entry.movedTo)
-          + ' (autre appareil ?). Reconnecte-toi ici avec ce pseudo et ton code secret.');
+          + ' (autre appareil ?). Reconnecte-toi ici avec ce pseudo et ton mot de passe.');
       }
 var devices = devicesFromEntry(entry);
       var mine = identity() && findDevice(devices, deviceId(), identity().pub);
@@ -1900,7 +2146,7 @@ var devices = devicesFromEntry(entry);
           putDevices(entry, devices);
         } else {
           throw WifiError('Cet appareil n\'est pas connecté à @' + me
-            + '. Reconnecte-toi ici avec ton code secret pour '
+            + '. Reconnecte-toi ici avec ton mot de passe pour '
             + 'ajouter cet appareil.');
         }
       }
@@ -3231,54 +3477,27 @@ var devices = devicesFromEntry(entry);
     }
 
     // ---------- Compte administrateur (3.17) ----------
-    // Reserve a @alex92 connecte, verification @ + code secret
+    // Reserve a @alex92 connecte, verification @ + mot de passe
     // contre le hash serveur, session memoire 10 min cote UI.
     var ADMIN_PSEUDO = 'alex92';
     function isAdminAccount() { return myPseudo() === ADMIN_PSEUDO; }
     async function adminVerify(pseudo, code) {
-      // Mot de passe du compte Pixel (pas le code Messages) :
-      // namespace derive du pseudo+mot de passe, check chiffre
-      // de l'entree account verifie localement. Aucun appel a
-      // l'annuaire Messages, donc jamais bloque par sa migration.
+      // Mot de passe du compte Pixel (pas le mot de passe
+      // Messages) : même vérification généralisée que la
+      // connexion des comptes liés. Aucun appel à l'annuaire
+      // Messages, donc jamais bloqué par sa migration.
       if (!isAdminAccount()) throw WifiError('Mode admin indisponible.');
       if (normalizePseudo(pseudo) !== ADMIN_PSEUDO) {
         throw WifiError('Pseudo administrateur incorrect.');
       }
       if (!code) throw WifiError('Entre le mot de passe de ton compte Pixel.');
-      var nsHash = await sha256Hex('pixel-account-v1\n'
-        + ADMIN_PSEUDO + '\n' + code);
-      var ns = 'pixel-account-' + nsHash.slice(0, 32);
-      var resp;
       try {
-        resp = await fetchFn('https://mantledb.sh/v2/' + ns + '/account',
-          { method: 'GET', headers: { 'Accept': 'application/json' } });
+        await verifyPixelAccountPassword(ADMIN_PSEUDO, code);
       } catch (e) {
-        throw WifiError('Vérification impossible : serveur du compte Pixel injoignable. Réessaie.');
-      }
-      if (resp.status === 404) {
-        throw WifiError('Mot de passe du compte Pixel incorrect.');
-      }
-      if (resp.status < 200 || resp.status >= 300) {
-        throw WifiError('Vérification impossible pour le moment. Réessaie.');
-      }
-      var entry = JSON.parse(await resp.text());
-      if (!entry || !entry.salt || !entry.check) {
-        throw WifiError('Mot de passe du compte Pixel incorrect.');
-      }
-      var derived = await pbkdf2(code, unb64(entry.salt), 120000);
-      var blob = unb64(entry.check);
-      if (blob.length < 48) throw WifiError('Mot de passe du compte Pixel incorrect.');
-      var iv = blob.subarray(0, 16);
-      var ct = blob.subarray(16, blob.length - 32);
-      var tag = blob.subarray(blob.length - 32);
-      var expected = await hmac(derived.subarray(16, 32),
-        concat([iv, ct]));
-      if (!constantTimeEquals(expected, tag)) {
-        throw WifiError('Mot de passe du compte Pixel incorrect.');
-      }
-      var plain = await aesCbc(false, derived.subarray(0, 16), iv, ct);
-      if (fromUtf8(plain) !== 'pixel-account-v1') {
-        throw WifiError('Mot de passe du compte Pixel incorrect.');
+        if (e && e.pixelPasswordIncorrect) {
+          throw WifiError('Mot de passe du compte Pixel incorrect.');
+        }
+        throw e;
       }
       return true;
     }
@@ -3375,7 +3594,7 @@ var devices = devicesFromEntry(entry);
     async function adminCreateUser(rawPseudo, code, displayName) {
       if (!isAdminAccount()) throw WifiError('Compte administrateur indisponible.');
       var pseudo = normalizeIdentifier(rawPseudo);
-      var err = validateIdentifier(pseudo) || validateCode(code);
+      var err = validateIdentifier(pseudo);
       if (err) throw WifiError(err);
       var existing = null, migrationUnknown = false;
       try { existing = await getJson('dir/' + pseudo, true); }
@@ -3387,6 +3606,8 @@ var devices = devicesFromEntry(entry);
       if (existing != null && !existing.removed) {
         throw WifiError('@' + pseudo + ' existe déjà.');
       }
+      var pwErr = validatePassword(code);
+      if (pwErr) throw WifiError(pwErr);
       var pair = await generateKeyPair();
       var salt = randomBytes(16);
       var entry = {
@@ -4407,6 +4628,8 @@ async function deleteStory(itemOrId) {
       hasIdentity: function () { return !!myPseudo(); },
       register: register,
       login: login,
+      loginKind: loginKind,
+      verifyMyCode: verifyMyCode,
       changePseudo: changePseudo,
       changeCode: changeCode,
       logout: logout,
@@ -4517,6 +4740,7 @@ async function deleteStory(itemOrId) {
     displayId: displayId,
     validateIdentifier: validateIdentifier,
     validateCode: validateCode,
+    validatePassword: validatePassword,
     createClient: createClient,
     MAX_TEXT_LENGTH: MAX_TEXT_LENGTH,
     MEDIA_CHUNK_CHARS: MEDIA_CHUNK_CHARS,

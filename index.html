@@ -76,15 +76,15 @@
         <input id="createName" type="text" placeholder="Ton prénom par exemple"
           maxlength="40" autocomplete="off">
       </label>
-      <label>Code secret (6 chiffres ou plus, c'est mieux)
-        <input id="createCode" type="password" inputmode="numeric"
-          placeholder="••••••" autocomplete="new-password">
+      <label>Mot de passe (8 caractères minimum, lettres, chiffres et symboles acceptés)
+        <input id="createCode" type="password"
+          placeholder="••••••••" autocomplete="new-password">
       </label>
-      <label>Répète le code secret
-        <input id="createCode2" type="password" inputmode="numeric"
-          placeholder="••••••" autocomplete="new-password">
+      <label>Répète le mot de passe
+        <input id="createCode2" type="password"
+          placeholder="••••••••" autocomplete="new-password">
       </label>
-      <p class="hint">Le code secret sert à te reconnecter avec ton
+      <p class="hint">Le mot de passe sert à te reconnecter avec ton
       pseudo ou ton numéro sur un autre appareil : cet appareil
       sera ajouté à ton compte, les autres resteront connectés.
       Ne le donne à personne.</p>
@@ -98,9 +98,9 @@
           placeholder="@ton.pseudo ou 06 12 34 56 78"
           autocapitalize="none" autocorrect="off" autocomplete="off">
       </label>
-      <label>Code secret
-        <input id="loginCode" type="password" inputmode="numeric"
-          placeholder="••••••" autocomplete="current-password">
+      <label><span id="loginCodeLabel">Mot de passe</span>
+        <input id="loginCode" type="password"
+          placeholder="••••••••" autocomplete="current-password">
       </label>
       <p class="hint">Te connecter ici ajoute cet iPhone à ton
       compte : tes autres appareils restent connectés et gardent
@@ -233,7 +233,7 @@
     </div>
   </section>
 
-  <!-- Paramètres : profil, pseudo, code, notifications, limites -->
+  <!-- Paramètres : profil, pseudo, mot de passe, notifications, limites -->
   <section id="viewInfo" class="view hidden">
     <div class="card">
       <h2>Mon profil</h2>
@@ -290,9 +290,9 @@
         <input id="newPseudo" type="text" placeholder="@nouveau.pseudo"
           autocapitalize="none" autocorrect="off" autocomplete="off">
       </label>
-      <label>Code secret actuel
-        <input id="changePseudoCode" type="password" inputmode="numeric"
-          placeholder="••••••" autocomplete="current-password">
+      <label><span id="changePseudoCodeLabel">Mot de passe actuel</span>
+        <input id="changePseudoCode" type="password"
+          placeholder="••••••••" autocomplete="current-password">
       </label>
       <p class="hint">Ton historique, tes clés, ton nom et ta photo ne
       changent pas. L'ancien pseudo ne pourra plus être réutilisé,
@@ -304,30 +304,30 @@
       <button id="changePseudoBtn" class="primary" type="button">Changer mon pseudo</button>
     </div>
     <div class="card" id="changeCodeCard">
-      <h2>Changer le code secret</h2>
-      <label>Code secret actuel
-        <input id="oldCode" type="password" inputmode="numeric"
-          placeholder="••••••" autocomplete="current-password">
+      <h2>Changer le mot de passe</h2>
+      <label><span id="oldCodeLabel">Mot de passe actuel</span>
+        <input id="oldCode" type="password"
+          placeholder="••••••••" autocomplete="current-password">
       </label>
-      <label>Nouveau code secret (6 chiffres ou plus, c'est mieux)
-        <input id="newCode" type="password" inputmode="numeric"
-          placeholder="••••••" autocomplete="new-password">
+      <label>Nouveau mot de passe (8 caractères minimum, lettres, chiffres et symboles acceptés)
+        <input id="newCode" type="password"
+          placeholder="••••••••" autocomplete="new-password">
       </label>
-      <label>Répète le nouveau code secret
-        <input id="newCode2" type="password" inputmode="numeric"
-          placeholder="••••••" autocomplete="new-password">
+      <label>Répète le nouveau mot de passe
+        <input id="newCode2" type="password"
+          placeholder="••••••••" autocomplete="new-password">
       </label>
-      <p class="hint">Le nouveau code servira à te reconnecter avec
+      <p class="hint" id="changeCodeHint">Le nouveau mot de passe servira à te reconnecter avec
       ton pseudo. Tes discussions et tes clés ne changent pas.</p>
-      <button id="changeCodeBtn" class="primary" type="button">Changer le code secret</button>
+      <button id="changeCodeBtn" class="primary" type="button">Changer le mot de passe</button>
     </div>
     <div class="card" id="logoutCard">
       <h2>Se déconnecter</h2>
       <p class="hint">La déconnexion retire seulement cet iPhone
       de ton compte : tes autres appareils restent connectés.
       L'historique reste sur cet iPhone. Tu pourras te
-      reconnecter ici avec ton pseudo ou ton numéro et ton code
-      secret ; cet iPhone sera alors réajouté à ton compte. Les
+      reconnecter ici avec ton pseudo ou ton numéro et ton mot de
+      passe ; cet iPhone sera alors réajouté à ton compte. Les
       messages non lus destinés à cet iPhone deviendront
       illisibles après la reconnexion, mais tes autres appareils
       garderont les leurs.</p>
@@ -414,13 +414,13 @@
         <li>Se déconnecter (Paramètres) retire seulement cet
         iPhone de ton compte et garde l'historique ; tes autres
         appareils restent connectés. Reconnexion avec ton pseudo
-        ou ton numéro et ton code secret : cet iPhone est réajouté.</li>
+        ou ton numéro et ton mot de passe : cet iPhone est réajouté.</li>
         <li>Ton compte peut être connecté sur plusieurs appareils
         à la fois : les nouveaux messages et tes messages envoyés
         arrivent sur chacun.</li>
         <li>Ton pseudo et tes discussions sont gardés sur cet iPhone.
         Si tu effaces les données de Safari, tu devras te reconnecter
-        avec ton pseudo ou ton numéro et ton code secret.</li>
+        avec ton pseudo ou ton numéro et ton mot de passe.</li>
       </ul>
       <p id="myPseudoInfo" class="hint"></p>
       <p id="quotaDiagnostic" class="hint"></p>
@@ -452,13 +452,13 @@
         <label>Nom d'affichage (optionnel)
           <input id="adminNewName" type="text" maxlength="40" autocomplete="off">
         </label>
-        <label>Code secret du nouveau compte
-          <input id="adminNewCode" type="password" inputmode="numeric"
-            placeholder="••••••" autocomplete="new-password">
+        <label>Mot de passe du nouveau compte (8 caractères minimum)
+          <input id="adminNewCode" type="password"
+            placeholder="••••••••" autocomplete="new-password">
         </label>
-        <label>Répète le code secret
-          <input id="adminNewCode2" type="password" inputmode="numeric"
-            placeholder="••••••" autocomplete="new-password">
+        <label>Répète le mot de passe
+          <input id="adminNewCode2" type="password"
+            placeholder="••••••••" autocomplete="new-password">
         </label>
         <button id="adminCreateBtn" class="primary" type="button">Créer l'utilisateur</button>
         <button id="adminRefreshBtn" class="link" type="button">Actualiser la liste</button>

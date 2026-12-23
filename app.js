@@ -1790,13 +1790,57 @@
   }
 
   // ---------- Actions ----------
+  // ---------- Mot de passe / compte Pixel lié ----------
+  // Le libellé du champ de connexion suit le type de compte :
+  // 'Mot de passe du compte Pixel' si dir/<pseudo>.pixelAccount,
+  // sinon 'Mot de passe' (Messages, ancien code numérique OK).
+  var loginKindSeq = 0;
+  var loginKindTimer = null;
+  async function updateLoginKind() {
+    var seq = ++loginKindSeq;
+    var identifier = PM.normalizeIdentifier($('loginPseudo').value);
+    var kind = 'unknown';
+    if (identifier && !PM.validateIdentifier(identifier)
+        && client.loginKind) {
+      try { kind = await client.loginKind(identifier); }
+      catch (e) { kind = 'unknown'; }
+    }
+    if (seq !== loginKindSeq) return; // saisie plus récente
+    $('loginCodeLabel').textContent = kind === 'pixel'
+      ? 'Mot de passe du compte Pixel' : 'Mot de passe';
+  }
+  function scheduleLoginKind() {
+    clearTimeout(loginKindTimer);
+    loginKindTimer = setTimeout(updateLoginKind, 600);
+  }
+  // Paramètres : mêmes libellés pour changer de pseudo / de mot
+  // de passe, et rappel si le mot de passe se change dans le
+  // compte Pixel.
+  async function updateSettingsPasswordLabels() {
+    var me = client.myPseudo();
+    if (!me || !client.loginKind) return;
+    var kind = 'unknown';
+    try { kind = await client.loginKind(me); } catch (e) {}
+    if (client.myPseudo() !== me) return;
+    var pixel = kind === 'pixel';
+    $('changePseudoCodeLabel').textContent = pixel
+      ? 'Mot de passe du compte Pixel' : 'Mot de passe actuel';
+    $('oldCodeLabel').textContent = pixel
+      ? 'Mot de passe du compte Pixel' : 'Mot de passe actuel';
+    $('changeCodeHint').textContent = pixel
+      ? 'Ce compte est lié à un compte Pixel : le mot de passe '
+        + 'se change dans ton compte Pixel, pas ici.'
+      : 'Le nouveau mot de passe servira à te reconnecter avec '
+        + 'ton pseudo. Tes discussions et tes clés ne changent pas.';
+  }
+
   async function doCreate() {
     var identifier = PM.normalizeIdentifier($('createPseudo').value);
     var code = $('createCode').value;
     var code2 = $('createCode2').value;
-    var err = PM.validateIdentifier(identifier) || PM.validateCode(code);
+    var err = PM.validateIdentifier(identifier) || PM.validatePassword(code);
     if (err) return toast(err);
-    if (code !== code2) return toast('Les deux codes secrets ne sont pas identiques.');
+    if (code !== code2) return toast('Les deux mots de passe ne sont pas identiques.');
     busy(true);
     try {
       await client.register(identifier, code, $('createName').value,
@@ -1811,7 +1855,11 @@
   async function doLogin() {
     var identifier = PM.normalizeIdentifier($('loginPseudo').value);
     var code = $('loginCode').value;
-    var err = PM.validateIdentifier(identifier) || PM.validateCode(code);
+    // Aucun contrôle de format : mot de passe Messages (ancien
+    // code numérique accepté), ou mot de passe du compte Pixel
+    // si le compte est lié.
+    var err = PM.validateIdentifier(identifier)
+      || (!code ? 'Entre ton mot de passe.' : null);
     if (err) return toast(err);
     busy(true);
     try {
@@ -2113,7 +2161,8 @@
     }
     var pseudo = PM.normalizePseudo($('newPseudo').value);
     var code = $('changePseudoCode').value;
-    var err = PM.validatePseudo(pseudo) || PM.validateCode(code);
+    var err = PM.validatePseudo(pseudo)
+      || (!code ? 'Entre ton mot de passe actuel.' : null);
     if (err) return toast(err);
     if (pseudo === client.myPseudo()) {
       return toast('C\'est déjà ton pseudo actuel.');
@@ -2146,10 +2195,11 @@
     }
     var oldCode = $('oldCode').value;
     var newCode = $('newCode').value;
-    var err = PM.validateCode(oldCode) || PM.validateCode(newCode);
+    var err = (!oldCode ? 'Entre ton mot de passe actuel.' : null)
+      || PM.validatePassword(newCode);
     if (err) return toast(err);
     if (newCode !== $('newCode2').value) {
-      return toast('Les deux nouveaux codes secrets ne sont pas identiques.');
+      return toast('Les deux nouveaux mots de passe ne sont pas identiques.');
     }
     busy(true);
     try {
@@ -2157,7 +2207,7 @@
       $('oldCode').value = '';
       $('newCode').value = '';
       $('newCode2').value = '';
-      toast('Code secret changé. Utilise le nouveau pour te reconnecter.');
+      toast('Mot de passe changé. Utilise le nouveau pour te reconnecter.');
     } catch (e) { toast(e.message); }
     busy(false);
   }
@@ -2168,7 +2218,7 @@
         + 'Seul cet iPhone sera retiré de ton compte : tes autres '
         + 'appareils resteront connectés. L\'historique reste sur '
         + 'cet iPhone. Tu pourras te reconnecter ici avec ton '
-        + 'pseudo ou ton numéro et ton code secret ; cet iPhone '
+        + 'pseudo ou ton numéro et ton mot de passe ; cet iPhone '
         + 'sera alors réajouté.')) {
       return;
     }
@@ -2195,7 +2245,7 @@
     show('onboarding');
     toast('Déconnecté sur cet iPhone. Tes autres appareils restent '
       + 'connectés. Reconnecte-toi ici avec ton pseudo ou ton '
-      + 'numéro et ton code secret quand tu veux.');
+      + 'numéro et ton mot de passe quand tu veux.');
   }
 
   async function doStartChat() {
@@ -2667,7 +2717,10 @@ client.markSent(openPseudo, id);
   $('showLoginBtn').addEventListener('click', function () {
     $('createBox').classList.add('hidden');
     $('loginBox').classList.remove('hidden');
+    updateLoginKind();
   });
+  $('loginPseudo').addEventListener('input', scheduleLoginKind);
+  $('loginPseudo').addEventListener('blur', updateLoginKind);
   $('showCreateBtn').addEventListener('click', function () {
     $('loginBox').classList.add('hidden');
     $('createBox').classList.remove('hidden');
@@ -3012,9 +3065,9 @@ client.markSent(openPseudo, id);
       if (!adminSessionOk()) { renderAdminCard(); return; }
       var pseudo = PM.normalizeIdentifier($('adminNewPseudo').value);
       var code = $('adminNewCode').value;
-      var err = PM.validateIdentifier(pseudo) || PM.validateCode(code);
+      var err = PM.validateIdentifier(pseudo) || PM.validatePassword(code);
       if (!err && code !== $('adminNewCode2').value) {
-        err = 'Les deux codes ne sont pas identiques.';
+        err = 'Les deux mots de passe ne sont pas identiques.';
       }
       if (err) return toast(err);
       busy(true);
@@ -3025,7 +3078,7 @@ client.markSent(openPseudo, id);
         $('adminNewName').value = '';
         $('adminNewCode').value = '';
         $('adminNewCode2').value = '';
-        toast('@' + pseudo + ' créé. Donne-lui son @ et son code en privé.', 9000);
+        toast('@' + pseudo + ' créé. Donne-lui son @ et son mot de passe en privé.', 9000);
         await refreshAdminUsers();
       } catch (e) { toast(e.message); }
       busy(false);
@@ -3054,6 +3107,7 @@ client.markSent(openPseudo, id);
       + '. Quota serveur partagé : 10 000 requêtes/jour.';
     renderMyProfile();
     renderAdminCard();
+    updateSettingsPasswordLabels();
     updateNotifUi();
     show('info');
   }
