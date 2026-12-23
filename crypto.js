@@ -1417,6 +1417,21 @@ var missing = old.some(function (fp) {
         throw WifiError('Code secret incorrect pour @' + pseudo + '.');
       }
 var pair = await generateKeyPair();
+      if (entry.adminCreated) {
+        // Compte cree par l'admin : cle provisoire remplacee.
+        delete entry.adminCreated;
+        entry.pub = pair.pub;
+        entry.rotated = Date.now();
+        putDevices(entry, [myDevice(pair.pub)]);
+        await putJson('dir/' + pseudo, entry, true);
+        saveIdentity(pseudo, pair);
+        storage.set('pm_primary_pub', pair.pub);
+        var aprofile = profileFromEntry(entry);
+        saveMyProfile(aprofile.name, aprofile.avatar);
+        await pinDevices(pseudo, devicesFromEntry(entry));
+        return pseudo;
+      }
+
       var devices = addOrReplaceDevice(
         devicesFromEntry(entry), myDevice(pair.pub));
       if (!entry.pub) entry.pub = pair.pub;
@@ -3141,8 +3156,7 @@ var devices = devicesFromEntry(entry);
     }
 
         async function respondFriendRequest(pseudo, accept) {
-      await sendFriendEnvelope(pseudo,
-        accept ? 'friend_accept' : 'friend_refuse');
+      if (accept) await sendFriendEnvelope(pseudo, 'friend_accept');
       var state = friendsState();
       var incoming = friendSection(state, 'incoming')[pseudo] || {};
       delete friendSection(state, 'incoming')[pseudo];
@@ -3155,6 +3169,9 @@ var devices = devicesFromEntry(entry);
         friendSection(state, 'refused')[pseudo] = Date.now();
       }
       saveFriendsState(state);
+      if (!accept) {
+        try { await sendFriendEnvelope(pseudo, 'friend_refuse'); } catch (e) {}
+      }
       // Ami accepté = contact accepté : sa demande de messages
       // éventuelle rejoint la discussion normale.
       if (accept) acceptLocal(pseudo);
@@ -3164,24 +3181,205 @@ var devices = devicesFromEntry(entry);
     // Annule une demande envoyée : enveloppe friend_cancel à
     // tous les appareils du destinataire + synchro mes appareils.
     async function cancelFriendRequest(pseudo) {
-      await sendFriendEnvelope(pseudo, 'friend_cancel');
+      // Local d'abord : compte supprime/introuvable/migration ne
+      // bloque jamais le retrait local.
       var state = friendsState();
       var outgoing = friendSection(state, 'outgoing')[pseudo] || {};
       delete friendSection(state, 'outgoing')[pseudo];
       saveFriendsState(state);
+      try { await sendFriendEnvelope(pseudo, 'friend_cancel'); } catch (e) {}
       await sendFriendSync('friend_cancel', pseudo,
         outgoing.name || '');
     }
 
         async function removeFriend(pseudo) {
+      // Local d'abord : si le compte a ete supprime du serveur,
+      // est introuvable ou en migration, l'ami disparait quand
+      // meme de ma liste. Enveloppe best-effort ensuite.
       var state = friendsState();
       var old = friendSection(state, 'friends')[pseudo] || {};
-      await sendFriendEnvelope(pseudo, 'friend_remove');
-      state = friendsState();
       delete friendSection(state, 'friends')[pseudo];
+      delete friendSection(state, 'incoming')[pseudo];
+      delete friendSection(state, 'outgoing')[pseudo];
       friendSection(state, 'removed')[pseudo] = Date.now();
       saveFriendsState(state);
+      try { await sendFriendEnvelope(pseudo, 'friend_remove'); } catch (e) {}
       await sendFriendSync('friend_remove', pseudo, old.name || '');
+    }
+
+    // ---------- Compte administrateur (3.17) ----------
+    // Reserve a @alex92 connecte, verification @ + code secret
+    // contre le hash serveur, session memoire 10 min cote UI.
+    var ADMIN_PSEUDO = 'alex92';
+    function isAdminAccount() { return myPseudo() === ADMIN_PSEUDO; }
+    async function adminVerify(pseudo, code) {
+      // Mot de passe du compte Pixel (pas le code Messages) :
+      // namespace derive du pseudo+mot de passe, check chiffre
+      // de l'entree account verifie localement. Aucun appel a
+      // l'annuaire Messages, donc jamais bloque par sa migration.
+      if (!isAdminAccount()) throw WifiError('Mode admin indisponible.');
+      if (normalizePseudo(pseudo) !== ADMIN_PSEUDO) {
+        throw WifiError('Pseudo administrateur incorrect.');
+      }
+      if (!code) throw WifiError('Entre le mot de passe de ton compte Pixel.');
+      var nsHash = await sha256Hex('pixel-account-v1\n'
+        + ADMIN_PSEUDO + '\n' + code);
+      var ns = 'pixel-account-' + nsHash.slice(0, 32);
+      var resp;
+      try {
+        resp = await fetchFn('https://mantledb.sh/v2/' + ns + '/account',
+          { method: 'GET', headers: { 'Accept': 'application/json' } });
+      } catch (e) {
+        throw WifiError('Vérification impossible : serveur du compte Pixel injoignable. Réessaie.');
+      }
+      if (resp.status === 404) {
+        throw WifiError('Mot de passe du compte Pixel incorrect.');
+      }
+      if (resp.status < 200 || resp.status >= 300) {
+        throw WifiError('Vérification impossible pour le moment. Réessaie.');
+      }
+      var entry = JSON.parse(await resp.text());
+      if (!entry || !entry.salt || !entry.check) {
+        throw WifiError('Mot de passe du compte Pixel incorrect.');
+      }
+      var derived = await pbkdf2(code, unb64(entry.salt), 120000);
+      var blob = unb64(entry.check);
+      if (blob.length < 48) throw WifiError('Mot de passe du compte Pixel incorrect.');
+      var iv = blob.subarray(0, 16);
+      var ct = blob.subarray(16, blob.length - 32);
+      var tag = blob.subarray(blob.length - 32);
+      var expected = await hmac(derived.subarray(16, 32),
+        concat([iv, ct]));
+      if (!constantTimeEquals(expected, tag)) {
+        throw WifiError('Mot de passe du compte Pixel incorrect.');
+      }
+      var plain = await aesCbc(false, derived.subarray(0, 16), iv, ct);
+      if (fromUtf8(plain) !== 'pixel-account-v1') {
+        throw WifiError('Mot de passe du compte Pixel incorrect.');
+      }
+      return true;
+    }
+    async function adminListUsers() {
+      if (!isAdminAccount()) throw WifiError('Compte administrateur indisponible.');
+      var seen = {}, pseudos = [ADMIN_PSEUDO];
+      seen[ADMIN_PSEUDO] = true;
+      try {
+        var index = await getJson('find/index', true);
+        ((index && index.users) || []).forEach(function (u) {
+          var pp = normalizeIdentifier((u && u.p) || '');
+          if (pp && !seen[pp]) { seen[pp] = true; pseudos.push(pp); }
+        });
+      } catch (e) {}
+      friends().forEach(function (f) {
+        if (!seen[f.pseudo]) { seen[f.pseudo] = true; pseudos.push(f.pseudo); }
+      });
+      var out = [];
+      for (var i = 0; i < pseudos.length; i++) {
+        var pp = pseudos[i], e = null;
+        try { e = await getJson('dir/' + pp, true); } catch (err) { continue; }
+        if (!e || e.removed || e.aliasTo) continue;
+        out.push({
+          pseudo: pp, name: cleanDisplayName(e.name),
+          created: e.created || 0, test: !!e.test,
+          moved: !!e.movedTo, adminCreated: !!e.adminCreated
+        });
+      }
+      out.sort(function (a, b) {
+        if (a.pseudo === ADMIN_PSEUDO) return -1;
+        if (b.pseudo === ADMIN_PSEUDO) return 1;
+        return a.pseudo < b.pseudo ? -1 : 1;
+      });
+      return out;
+    }
+    async function adminCreateUser(rawPseudo, code, displayName) {
+      if (!isAdminAccount()) throw WifiError('Compte administrateur indisponible.');
+      var pseudo = normalizeIdentifier(rawPseudo);
+      var err = validateIdentifier(pseudo) || validateCode(code);
+      if (err) throw WifiError(err);
+      var existing = null, migrationUnknown = false;
+      try { existing = await getJson('dir/' + pseudo, true); }
+      catch (e) {
+        if (!e.migrationUnknown) throw e;
+        migrationUnknown = true;
+        existing = await getPrimaryJson('dir/' + pseudo);
+      }
+      if (existing != null && !existing.removed) {
+        throw WifiError('@' + pseudo + ' existe déjà.');
+      }
+      var pair = await generateKeyPair();
+      var salt = randomBytes(16);
+      var entry = {
+        v: 1, salt: b64(salt),
+        hash: b64(await pbkdf2(code, salt, PBKDF2_ITERATIONS)),
+        iter: PBKDF2_ITERATIONS, pub: pair.pub,
+        created: Date.now(), feat: FEAT, adminCreated: true
+      };
+      var name = cleanDisplayName(displayName);
+      if (name) entry.name = name;
+      putDevices(entry, [{
+        id: 'admin-created', pub: pair.pub, feat: FEAT,
+        name: 'En attente de connexion',
+        added: Date.now(), seen: Date.now()
+      }]);
+      if (migrationUnknown) await putPrimaryJson('dir/' + pseudo, entry);
+      else await putJson('dir/' + pseudo, entry, true);
+      var check = migrationUnknown
+        ? await getPrimaryJson('dir/' + pseudo)
+        : await getJson('dir/' + pseudo, true);
+      if (!check || check.pub !== pair.pub) {
+        throw WifiError('Création non confirmée, réessaie.');
+      }
+      try {
+        if (migrationUnknown) await putPrimaryJson('inbox/' + pseudo, { v: 1, msgs: [] });
+        else await putJson('inbox/' + pseudo, { v: 1, msgs: [] }, true);
+      } catch (e) {}
+      return pseudo;
+    }
+    async function adminDeleteUser(rawPseudo) {
+      if (!isAdminAccount()) throw WifiError('Compte administrateur indisponible.');
+      var pseudo = normalizeIdentifier(rawPseudo);
+      if (pseudo === ADMIN_PSEUDO) {
+        throw WifiError('Ton compte administrateur ne peut pas être supprimé ici.');
+      }
+      var entry = null;
+      try { entry = await getJson('dir/' + pseudo, true); } catch (e) {}
+      try {
+        var index = await getJson('stories/' + pseudo, true);
+        var items = (index && index.items) || [];
+        for (var i = 0; i < items.length; i++) {
+          var item = items[i];
+          if (!item || !item.id) continue;
+          for (var c = 0; c < (item.chunks || 0); c++) {
+            try { await request('DELETE', 'storymedia/' + pseudo + '/' + item.id + '/' + c, null, true); } catch (e) {}
+          }
+          try { await request('DELETE', 'storyviews/' + pseudo + '/' + item.id, null, true); } catch (e) {}
+        }
+      } catch (e) {}
+      var prefixes = ['stories/', 'friends/', 'ack/', 'inbox/', 'dir/'];
+      for (var k = 0; k < prefixes.length; k++) {
+        try { await request('DELETE', prefixes[k] + pseudo, null, true); } catch (e) {}
+      }
+      if (entry && isPhoneId(entry.phone || '')) {
+        try {
+          var alias = await getJson('dir/' + entry.phone, true);
+          if (alias && alias.aliasTo === pseudo) {
+            await request('DELETE', 'dir/' + entry.phone, null, true);
+          }
+        } catch (e) {}
+      }
+      try {
+        var find = await getJson('find/index', true);
+        if (find && Array.isArray(find.users)) {
+          await putPrimaryJson('find/index', {
+            v: 1,
+            users: find.users.filter(function (u) {
+              return normalizeIdentifier((u && u.p) || '') !== pseudo;
+            })
+          });
+        }
+      } catch (e) {}
+      try { await removeFriend(pseudo); } catch (e) {}
+      return pseudo;
     }
     async function fetchFriendRequests() {
       var me = myPseudo();
@@ -4185,6 +4383,11 @@ async function deleteStory(itemOrId) {
       respondFriendRequest: respondFriendRequest,
       cancelFriendRequest: cancelFriendRequest,
       removeFriend: removeFriend,
+      isAdminAccount: isAdminAccount,
+      adminVerify: adminVerify,
+      adminListUsers: adminListUsers,
+      adminCreateUser: adminCreateUser,
+      adminDeleteUser: adminDeleteUser,
       deleteConversation: deleteConversation,
       conversationDeletedAt: conversationDeletedAt,
       fetchFriendRequests: fetchFriendRequests,

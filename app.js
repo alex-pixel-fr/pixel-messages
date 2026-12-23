@@ -2935,6 +2935,111 @@ client.markSent(openPseudo, id);
     $('customNameBox').classList.remove('hidden');
     $('customNameInput').focus();
   }
+
+  // ---------- Compte administrateur (3.17) ----------
+  var adminVerifiedUntil = 0;
+  function adminSessionOk() {
+    return client.isAdminAccount && client.isAdminAccount()
+      && Date.now() < adminVerifiedUntil;
+  }
+  function renderAdminCard() {
+    var card = $('adminCard');
+    if (!card) return;
+    var showAdmin = !!(client.isAdminAccount && client.isAdminAccount());
+    card.classList.toggle('hidden', !showAdmin);
+    if (!showAdmin) { adminVerifiedUntil = 0; return; }
+    $('adminVerifyBox').classList.toggle('hidden', adminSessionOk());
+    $('adminPanel').classList.toggle('hidden', !adminSessionOk());
+  }
+  async function refreshAdminUsers() {
+    if (!adminSessionOk()) { renderAdminCard(); return; }
+    busy(true);
+    try {
+      var users = await client.adminListUsers();
+      $('adminStatus').textContent = users.length
+        + ' utilisateur(s) dans l\'index de recherche du serveur. '
+        + 'Un compte jamais publié dans l\'index peut ne pas apparaître.';
+      $('adminUsers').innerHTML = users.map(function (u) {
+        var label = '@' + u.pseudo
+          + (u.name ? ' · ' + u.name : '')
+          + (u.test ? ' · test' : '')
+          + (u.moved ? ' · ancien @' : '')
+          + (u.adminCreated ? ' · créé par l\'admin' : '');
+        return '<div class="friend-row"><div class="conv-main">'
+          + '<div class="conv-name">' + esc(label) + '</div></div>'
+          + '<div class="friend-actions">'
+          + '<button class="friend-btn secondary" type="button" '
+          + 'data-admin-delete="' + esc(u.pseudo) + '">Supprimer</button>'
+          + '</div></div>';
+      }).join('');
+      Array.prototype.forEach.call(
+        $('adminUsers').querySelectorAll('[data-admin-delete]'),
+        function (btn) {
+          btn.addEventListener('click', async function () {
+            var pseudo = btn.getAttribute('data-admin-delete');
+            if (!adminSessionOk()) { renderAdminCard(); return; }
+            if (!window.confirm('Supprimer @' + pseudo
+                + ' du serveur ?\n\nSon compte, sa boîte, ses '
+                + 'demandes d\'ami et ses stories seront supprimés. '
+                + 'La personne ne pourra plus se connecter avec ce @. '
+                + 'C\'est définitif.')) return;
+            busy(true);
+            try {
+              await client.adminDeleteUser(pseudo);
+              toast('@' + pseudo + ' supprimé du serveur.');
+              await refreshAdminUsers();
+              renderFriends();
+            } catch (e) { toast(e.message); }
+            busy(false);
+          });
+        });
+    } catch (e) { toast(e.message); }
+    busy(false);
+  }
+  function bindAdminUi() {
+    if (!$('adminCard')) return;
+    $('adminVerifyBtn').addEventListener('click', async function () {
+      busy(true);
+      try {
+        await client.adminVerify($('adminPseudo').value,
+          $('adminCode').value);
+        $('adminCode').value = '';
+        adminVerifiedUntil = Date.now() + 10 * 60 * 1000;
+        renderAdminCard();
+        await refreshAdminUsers();
+      } catch (e) { toast(e.message); }
+      busy(false);
+    });
+    $('adminCreateBtn').addEventListener('click', async function () {
+      if (!adminSessionOk()) { renderAdminCard(); return; }
+      var pseudo = PM.normalizeIdentifier($('adminNewPseudo').value);
+      var code = $('adminNewCode').value;
+      var err = PM.validateIdentifier(pseudo) || PM.validateCode(code);
+      if (!err && code !== $('adminNewCode2').value) {
+        err = 'Les deux codes ne sont pas identiques.';
+      }
+      if (err) return toast(err);
+      busy(true);
+      try {
+        await client.adminCreateUser(pseudo, code,
+          $('adminNewName').value);
+        $('adminNewPseudo').value = '';
+        $('adminNewName').value = '';
+        $('adminNewCode').value = '';
+        $('adminNewCode2').value = '';
+        toast('@' + pseudo + ' créé. Donne-lui son @ et son code en privé.', 9000);
+        await refreshAdminUsers();
+      } catch (e) { toast(e.message); }
+      busy(false);
+    });
+    $('adminRefreshBtn').addEventListener('click', refreshAdminUsers);
+    $('adminLockBtn').addEventListener('click', function () {
+      adminVerifiedUntil = 0;
+      $('adminUsers').innerHTML = '';
+      renderAdminCard();
+    });
+  }
+
   function openSettings() {
     $('myPseudoInfo').textContent = client.myPseudo()
       ? 'Ton compte : ' + displayId(client.myPseudo()) : '';
@@ -2950,6 +3055,7 @@ client.markSent(openPseudo, id);
       + ' · photo en file : ' + (d.pendingAvatar ? 'oui' : 'non')
       + '. Quota serveur partagé : 10 000 requêtes/jour.';
     renderMyProfile();
+    renderAdminCard();
     updateNotifUi();
     show('info');
   }
@@ -3015,6 +3121,7 @@ client.markSent(openPseudo, id);
       + 'Envoie un message vocal avec le micro.', 6000);
   });
   $('settingsBtn').addEventListener('click', openSettings);
+  bindAdminUi();
   $('linkPhoneBtn').addEventListener('click', doLinkPhone);
   $('sharePhoneBtn').addEventListener('click', async function () {
     var me = client.myPseudo() || '';
