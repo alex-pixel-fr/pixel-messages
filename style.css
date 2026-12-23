@@ -511,7 +511,14 @@ button.link {
   max-height: 70vh; overflow-y: auto;
 }
 #storyViewersTitle { font-size: 19px; font-weight: 700; margin-bottom: 12px; }
-.story-viewer-row { padding: 9px 0; border-top: 1px solid #e3e8f2; }
+.story-viewer-row {
+  display: flex; align-items: center; gap: 12px; width: 100%;
+  padding: 9px 4px; border: none; border-top: 1px solid #e3e8f2;
+  background: transparent; color: inherit; text-align: left;
+  cursor: pointer; font: inherit; box-sizing: border-box;
+}
+.story-viewer-avatar { width: 44px; height: 44px; font-size: 19px; flex: none; }
+.story-viewer-texts { display: flex; flex-direction: column; min-width: 0; }
 .story-viewer-row:first-child { border-top: none; }
 .story-viewer-name { font-size: 16px; font-weight: 600; }
 .story-viewer-sub { font-size: 13px; opacity: .65; }
@@ -548,6 +555,16 @@ button.link {
 }
 .amis-menu-row:first-child { border-top: none; }
 .amis-menu-row span:first-child { flex: 1; }
+#menuMessageRequestsBtn {
+  position: relative; justify-content: center; padding: 9px 0;
+}
+#menuMessageRequestsBtn span:first-child {
+  flex: none; text-align: center;
+}
+#menuMessageRequestsBtn .count-circle {
+  position: absolute; right: 0; flex: none;
+  min-width: 26px; height: 26px; box-sizing: border-box;
+}
 .count-circle {
   flex: none; min-width: 26px; height: 26px; padding: 0 7px;
   border-radius: 999px; background: #0b57d0; color: #fff;

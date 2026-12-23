@@ -2681,6 +2681,30 @@ client.markSent(openPseudo, id);
     doStoryChosen(file);
   });
   $('storyClose').addEventListener('click', closeStoryViewer);
+  // Glisser de haut en bas sur la story = fermer.
+  var storyTouchStart = null;
+  var storySwipeClosedAt = 0;
+  $('storyOverlay').addEventListener('touchstart', function (e) {
+    if (!$('storyViewersOverlay').classList.contains('hidden')) {
+      storyTouchStart = null; return;
+    }
+    var t = e.changedTouches[0];
+    storyTouchStart = { x: t.clientX, y: t.clientY };
+  }, { passive: true });
+  $('storyOverlay').addEventListener('touchmove', function (e) {
+    if (!storyTouchStart) return;
+    var t = e.changedTouches[0];
+    var dy = t.clientY - storyTouchStart.y;
+    var dx = t.clientX - storyTouchStart.x;
+    if (dy > 80 && dy > Math.abs(dx) * 1.5) {
+      storyTouchStart = null;
+      storySwipeClosedAt = Date.now();
+      closeStoryViewer();
+    }
+  }, { passive: true });
+  $('storyOverlay').addEventListener('touchend', function () {
+    storyTouchStart = null;
+  }, { passive: true });
   $('storyViewers').addEventListener('click', function () {
     var views = (storyViewer && storyViewer.views) || [];
     $('storyViewersTitle').textContent = views.length
@@ -2688,27 +2712,46 @@ client.markSent(openPseudo, id);
     $('storyViewersList').innerHTML = views.length
       ? views.map(function (v) {
           var label = contactName(v.viewer) || displayId(v.viewer);
-          return '<div class="story-viewer-row">'
-            + '<div class="story-viewer-name">' + esc(label) + '</div>'
-            + '<div class="story-viewer-sub">'
+          return '<button type="button" class="story-viewer-row"'
+            + ' data-viewer="' + esc(v.viewer) + '"'
+            + ' aria-label="Ouvrir la discussion avec '
+            + esc(label) + '">'
+            + avatarHtml(v.viewer, 'story-viewer-avatar')
+            + '<span class="story-viewer-texts">'
+            + '<span class="story-viewer-name">' + esc(label)
+            + '</span>'
+            + '<span class="story-viewer-sub">'
             + esc(displayId(v.viewer)) + ' · '
             + esc(fmtDate(v.date)) + ' ' + esc(fmtTime(v.date))
-            + '</div></div>';
+            + '</span></span></button>';
         }).join('')
       : '<div class="story-viewer-row">Personne n\'a encore vu '
         + 'cette story.</div>';
+    Array.prototype.forEach.call(
+      $('storyViewersList').querySelectorAll('[data-viewer]'),
+      function (row) {
+        row.addEventListener('click', function () {
+          var pseudo = row.getAttribute('data-viewer');
+          // Fermer la story d'abord : le retour depuis la
+          // conversation va a l'accueil, pas a la story.
+          closeStoryViewer();
+          openChat(pseudo);
+        });
+      });
     $('storyViewersOverlay').classList.remove('hidden');
   });
   $('storyViewersClose').addEventListener('click', function () {
     $('storyViewersOverlay').classList.add('hidden');
   });
   $('storyPrev').addEventListener('click', function () {
+    if (Date.now() - storySwipeClosedAt < 500) return;
     if (storyViewer && storyViewer.index > 0) {
       storyViewer.index--;
       showStoryItem();
     }
   });
   $('storyNext').addEventListener('click', function () {
+    if (Date.now() - storySwipeClosedAt < 500) return;
     if (storyViewer
         && storyViewer.index < storyViewer.group.items.length - 1) {
       storyViewer.index++;
