@@ -1524,6 +1524,17 @@
     if (e && e.identityStale && !identityStaleWarned) {
       identityStaleWarned = true;
       toast(e.message);
+      // Session d'avant le correctif : rouvrir directement la
+      // connexion (pseudo pré-rempli, identité locale gardée)
+      // pour ré-ajouter cet appareil avec le mot de passe,
+      // sans passer par une déconnexion qui efface la clé.
+      if (client.myPseudo()) {
+        $('loginPseudo').value = client.myPseudo();
+        $('createBox').classList.add('hidden');
+        $('loginBox').classList.remove('hidden');
+        show('onboarding');
+        updateLoginKind();
+      }
       return true;
     }
     return false;

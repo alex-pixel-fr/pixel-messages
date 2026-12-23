@@ -1267,6 +1267,59 @@ function identity() { return loadJson('pm_identity', null); }
       kept.push(mine);
       return kept;
     }
+    // Preuve locale qu'un mot de passe (Pixel si lié) vient
+    // d'être vérifié pour CETTE clé sur CET appareil. Sert à
+    // ré-ajouter automatiquement l'appareil si un autre
+    // téléphone écrase dir/<moi> juste après la connexion
+    // (course d'écriture : l'iPhone paraissait connecté mais
+    // absent de devices[]). Jamais le mot de passe lui-même.
+    var DEVICE_AUTH_TTL = 30 * 24 * 60 * 60 * 1000;
+    function rememberDeviceAuth(pseudo, pub) {
+      saveJson('pm_device_auth', { pseudo: pseudo, pub: pub,
+        id: deviceId(), at: Date.now() });
+    }
+    function hasFreshDeviceAuth(pseudo, pub) {
+      var a = loadJson('pm_device_auth', null);
+      return !!(a && a.pseudo === pseudo && a.pub === pub
+        && a.id === deviceId()
+        && Date.now() - (a.at || 0) <= DEVICE_AUTH_TTL);
+    }
+    // Publie cet appareil dans dir/<pseudo> en relisant
+    // l'entrée la plus récente à chaque essai et en fusionnant
+    // devices[] : si un autre appareil écrit entre-temps et
+    // écrase notre ajout, on réessaie sur son entrée au lieu
+    // de perdre l'appareil ou d'écraser ses champs.
+    async function publishOwnDevice(pseudo, pub, seedEntry, pixelLinked) {
+      var entry = seedEntry;
+      for (var attempt = 0; attempt < 4; attempt++) {
+        if (attempt > 0 || !entry) {
+          entry = await getJson('dir/' + pseudo, true);
+          if (!entry || entry.removed || entry.movedTo) {
+            throw WifiError('La connexion de cet appareil n\'a pas pu '
+              + 'être vérifiée. Réessaie.');
+          }
+        }
+        if (pixelLinked) entry.pixelAccount = true;
+        var devices = addOrReplaceDevice(
+          devicesFromEntry(entry), myDevice(pub));
+        if (!entry.pub) entry.pub = pub;
+        entry.rotated = Date.now();
+        putDevices(entry, devices);
+        await (isProvisionalEntry(entry)
+          ? putPrimaryJson('dir/' + pseudo, entry)
+          : putJson('dir/' + pseudo, entry, true));
+        var check = await getJson('dir/' + pseudo, true);
+        var mine = check && findDevice(
+          devicesFromEntry(check), deviceId(), pub);
+        if (mine && mine.pub === pub) {
+          cacheJson('dir/' + pseudo, check);
+          return check;
+        }
+        entry = null; // écrasé par un autre appareil : réessayer
+      }
+      throw WifiError('La connexion de cet appareil n\'a pas pu '
+        + 'être vérifiée. Réessaie.');
+    }
     // 3.0 cause racine des pertes silencieuses : se reconnecter
     // avec le meme pseudo sur un autre appareil fait tourner la
     // cle dans l'annuaire. L'ancien appareil garde une identite
@@ -1312,10 +1365,13 @@ function identity() { return loadJson('pm_identity', null); }
           putDevices(entry, devices);
           await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry, priority));
         }
-      } else if (identity() && entry.pub === identity().pub) {
-        devices = addOrReplaceDevice(devices, myDevice(identity().pub));
-        putDevices(entry, devices);
-        await (isProvisionalEntry(entry) ? putPrimaryJson('dir/' + me, entry) : putJson('dir/' + me, entry, priority));
+      } else if (identity() && (entry.pub === identity().pub
+          || hasFreshDeviceAuth(me, identity().pub))) {
+        // Clé principale, ou mot de passe vérifié récemment sur
+        // cet appareil mais ajout écrasé par un autre téléphone :
+        // ré-ajouter automatiquement, sans déconnexion.
+        entry = await publishOwnDevice(me, identity().pub, entry,
+          !!entry.pixelAccount);
       } else {
         var e2 = WifiError('Cet appareil n\'est pas encore connecté à @'
           + me + '. Déconnecte-toi puis reconnecte-toi ici avec ton '
@@ -1747,6 +1803,7 @@ var missing = old.some(function (fp) {
       clearKey('pm_old_pseudos');
       rememberPixelAccount(false);
       saveIdentity(pseudo, pair);
+      rememberDeviceAuth(pseudo, pair.pub);
       saveMyProfile(name, '');
       storage.set('pm_primary_pub', pair.pub);
       if (isPhoneId(pseudo)) {
@@ -1843,7 +1900,16 @@ var missing = old.some(function (fp) {
         }
       }
       rememberPixelAccount(pixelLinked);
-var pair = await generateKeyPair();
+      // Reconnexion sur un appareil qui a déjà une clé pour ce
+      // pseudo : la réutiliser (les non-lus chiffrés pour elle
+      // restent lisibles) et simplement ré-ajouter l'appareil.
+      var existingId = identity();
+      var pair = (existingId && existingId.pseudo === pseudo
+          && existingId.pub && existingId.priv
+          && !findDevice(devicesFromEntry(entry),
+            deviceId(), existingId.pub))
+        ? { pub: existingId.pub, priv: existingId.priv }
+        : await generateKeyPair();
       if (entry.adminCreated) {
         // Compte cree par l'admin : cle provisoire remplacee.
         delete entry.adminCreated;
@@ -1852,6 +1918,7 @@ var pair = await generateKeyPair();
         putDevices(entry, [myDevice(pair.pub)]);
         await putJson('dir/' + pseudo, entry, true);
         saveIdentity(pseudo, pair);
+        rememberDeviceAuth(pseudo, pair.pub);
         storage.set('pm_primary_pub', pair.pub);
         var aprofile = profileFromEntry(entry);
         saveMyProfile(aprofile.name, aprofile.avatar);
@@ -1859,19 +1926,13 @@ var pair = await generateKeyPair();
         return pseudo;
       }
 
-      var devices = addOrReplaceDevice(
-        devicesFromEntry(entry), myDevice(pair.pub));
-      if (!entry.pub) entry.pub = pair.pub;
-      entry.rotated = Date.now();
-      putDevices(entry, devices);
-      await putJson('dir/' + pseudo, entry);
-      var checkLogin = await getJson('dir/' + pseudo);
-      if (!checkLogin || !findDevice(
-          devicesFromEntry(checkLogin), deviceId(), pair.pub)) {
-        throw WifiError('La connexion de cet appareil n\'a pas pu '
-          + 'être vérifiée. Réessaie.');
-      }
+      // Ajout de l'appareil résistant aux écritures concurrentes
+      // des autres téléphones (relecture + fusion + réessais).
+      entry = await publishOwnDevice(pseudo, pair.pub, entry,
+        pixelLinked);
+      var devices = devicesFromEntry(entry);
       saveIdentity(pseudo, pair);
+      rememberDeviceAuth(pseudo, pair.pub);
       storage.set('pm_primary_pub', entry.pub || '');
       // Nom/avatar déjà sur le serveur : gardés en local.
       var profile = profileFromEntry(entry);
@@ -2164,6 +2225,7 @@ function logout() {
         })();
       }
       clearKey('pm_identity');
+      clearKey('pm_device_auth');
       clearKey('pm_pixel_account');
       clearKey('pm_my_profile');
       clearKey('pm_phone');
