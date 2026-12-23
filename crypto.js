@@ -733,7 +733,7 @@
       if (resp.status === 404) return null;
       if (resp.status === 429) {
         if (isLegacy) {
-          legacyPausedUntil = Date.now() + 60000;
+          legacyPausedUntil = Date.now() + 600000; // 429 Mantle: pause 10 min, sinon on entretient le quota
           var le = WifiError('Ancien serveur limité.'); le.rateLimited = true; le.retryAfterMs = 5000; throw le;
         }
         throw rateError(note429(resp));
@@ -756,9 +756,15 @@
         var primary = null, primaryErr = null;
         try { primary = await rawRequest(base, method, key, body, false); }
         catch (e) { primaryErr = e; }
-        var mergeable = /^(inbox|friends|ack|dir)\//.test(key) || key === 'find/index';
-        var dueLegacy = !primary || primaryErr
-          || (mergeable && Date.now() - (legacyCheckedAt[key] || 0) > 60000);
+        var mergeable = /^(inbox|friends|ack)\//.test(key);
+        var provisional = false;
+        if (primary && key.indexOf('dir/') === 0) {
+          try { var pj = JSON.parse(primary); provisional = !!((pj.migratedPending && !pj.hash) || pj.createdDuringMigration); } catch (eP) {}
+        }
+        // Entree Cloudflare complete : aucun appel Mantle (quota 10k/24h).
+        // Fusion legacy seulement si absente/provisoire, ou boites (5 min).
+        var dueLegacy = !primary || primaryErr || provisional
+          || (mergeable && Date.now() - (legacyCheckedAt[key] || 0) > 300000);
         if (!dueLegacy || Date.now() < legacyPausedUntil) {
           if (primaryErr) throw primaryErr;
           // 3.12 : Cloudflare 404 + ancien serveur inconnu (pause
@@ -807,7 +813,9 @@
       // pour les anciennes versions, sans jamais bloquer sur son 429.
       try {
         var out = await rawRequest(base, method, key, body, false);
-        if (Date.now() >= legacyPausedUntil) {
+        // Miroir Mantle reduit a l'essentiel (pas media/stories/ack).
+        if (Date.now() >= legacyPausedUntil
+            && /^(dir|inbox|friends)\//.test(key)) {
           try { await rawRequest(legacyBase, method, key, body, true); } catch (e6) {}
         }
         return out;
@@ -1407,9 +1415,9 @@ var missing = old.some(function (fp) {
       if (!entry.hash || !entry.salt) {
         throw WifiError('Le compte @' + pseudo + ' est en cours de '
           + 'migration vers le nouveau serveur : il n\'est pas '
-          + 'supprime. Ouvre Pixel Messages sur un appareil deja '
-          + 'connecte a ce compte, puis reessaie ici dans quelques '
-          + 'minutes.');
+          + 'supprime. Sur un appareil deja connecte a ce compte, '
+          + 'ouvre Parametres > Changer mon code secret (meme code '
+          + 'accepte) pour reparer, puis reessaie ici.');
       }
       var actual = await pbkdf2(code, unb64(entry.salt || ''),
         entry.iter || PBKDF2_ITERATIONS);
@@ -1496,6 +1504,18 @@ var mine = identity() && findDevice(
             + 'ajouter cet appareil.');
         }
       }
+      if (!entry.hash || !entry.salt) {
+        // Entree provisoire (migration, hash encore sur Mantle sature) :
+        // cet appareil est deja connecte (cle locale = appareil publie),
+        // le code saisi devient le code verifie sur Cloudflare.
+        var rsalt = randomBytes(16);
+        entry.salt = b64(rsalt);
+        entry.hash = b64(await pbkdf2(code, rsalt, PBKDF2_ITERATIONS));
+        entry.iter = PBKDF2_ITERATIONS;
+        delete entry.migratedPending;
+        await putPrimaryJson('dir/' + me, entry);
+        return entry;
+      }
       var actual = await pbkdf2(code, unb64(entry.salt || ''),
         entry.iter || PBKDF2_ITERATIONS);
       if (!constantTimeEquals(unb64(entry.hash || ''), actual)) {
@@ -1515,6 +1535,7 @@ var mine = identity() && findDevice(
       entry.hash = b64(await pbkdf2(newCode, salt, PBKDF2_ITERATIONS));
       entry.iter = PBKDF2_ITERATIONS;
       entry.feat = FEAT;
+      delete entry.migratedPending;
       await putJson('dir/' + myPseudo(), entry);
       var check = await getJson('dir/' + myPseudo());
 if (!check || check.hash !== entry.hash) {
