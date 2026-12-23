@@ -537,7 +537,10 @@
     if (p.length < 3 || !p[1] || !(date > 0)) return { invalid: true };
     return { id: p[1], date: date };
   }
-  // ---------- Appels audio WebRTC (feat:7) ----------
+  // ---------- Appels audio/video WebRTC (feat:7) ----------
+  // Video = capacite separee devices[].video + media:"video"
+  // dans CALL1 (absent = audio, compat anciennes versions),
+  // pas un nouveau feat (feat:8 = groupes cote Android).
   // Capacités de CET appareil, publiées dans devices[] :
   // calls=true si RTCPeerConnection + getUserMedia sont là
   // (ils n'existent qu'en contexte sécurisé : https, ou le
@@ -588,6 +591,10 @@
       || String(nav.platform || 'web');
     return {
       calls: calls,
+      // Camera presente impossible a savoir sans permission :
+      // video suit calls, un refus/absence de camera a
+      // l'appel retombe en audio signale (answer media audio).
+      video: calls,
       platform: isIos ? 'ios' : 'web',
       sdk: 0,
       os: os.replace(/[\u0000-\u001f\u007f]/g, ' ').substring(0, 60)
@@ -602,6 +609,7 @@
     var sdk = parseInt(d.sdk, 10);
     return {
       calls: d.calls === true,
+      video: d.video === true,
       platform: platform,
       sdk: (sdk > 0 && sdk < 10000) ? sdk : 0,
       os: (typeof d.os === 'string')
@@ -620,13 +628,17 @@
       return {
         id: d && d.id ? String(d.id) : '',
         feat: parseInt(d && d.feat, 10) || 0,
-        calls: caps.calls, platform: caps.platform,
+        calls: caps.calls, video: caps.video,
+        platform: caps.platform,
         sdk: caps.sdk, os: caps.os,
         name: (d && d.name) || ''
       };
     });
     var callDevices = list.filter(function (d) {
       return d.feat >= CALL_FEAT && d.calls;
+    });
+    var videoCallDevices = list.filter(function (d) {
+      return d.feat >= CALL_FEAT && d.calls && d.video;
     });
     var androidTooOld = null;
     list.forEach(function (d) {
@@ -640,7 +652,9 @@
     });
     return {
       canCall: callDevices.length > 0,
+      canVideoCall: videoCallDevices.length > 0,
       callDevices: callDevices,
+      videoCallDevices: videoCallDevices,
       devices: list,
       androidTooOld: androidTooOld,
       hasAndroid: list.some(function (d) {
@@ -675,7 +689,12 @@
           && obj.ts > 0)) {
       return { invalid: true };
     }
-    var out = { v: 1, id: obj.id, kind: obj.kind, ts: obj.ts };
+    if (obj.media != null && obj.media !== 'audio'
+        && obj.media !== 'video') {
+      return { invalid: true };
+    }
+    var out = { v: 1, id: obj.id, kind: obj.kind, ts: obj.ts,
+      media: obj.media === 'video' ? 'video' : 'audio' };
     if (obj.kind === 'offer' || obj.kind === 'answer') {
       if (typeof obj.sdp !== 'string' || !obj.sdp
           || obj.sdp.length > CALL_SDP_MAX) {
@@ -698,6 +717,7 @@
     if (signal.sdp) obj.sdp = signal.sdp;
     obj.ts = signal.ts || Date.now();
     if (signal.fromDev) obj.fromDev = signal.fromDev;
+    if (signal.media === 'video') obj.media = 'video';
     var text = '\u0001CALL1|' + JSON.stringify(obj);
     var parsed = parseCallSignal(text);
     if (!parsed || parsed.invalid) {
@@ -1166,7 +1186,8 @@ function identity() { return loadJson('pm_identity', null); }
           out.push({
             id: d.id, pub: d.pub, feat: parseInt(d.feat, 10) || 0,
             name: d.name || '', added: d.added || 0, seen: d.seen || 0,
-            calls: caps.calls, platform: caps.platform,
+            calls: caps.calls, video: caps.video,
+            platform: caps.platform,
             sdk: caps.sdk, os: caps.os
           });
         }
@@ -1174,7 +1195,8 @@ function identity() { return loadJson('pm_identity', null); }
       if (!out.length && entry.pub) out.push({
         id: 'legacy', pub: entry.pub,
         feat: parseInt(entry.feat, 10) || 0, name: 'Ancien appareil',
-        added: 0, seen: 0, calls: false, platform: '', sdk: 0, os: ''
+        added: 0, seen: 0, calls: false, video: false,
+        platform: '', sdk: 0, os: ''
       });
       return out;
     }
@@ -1189,6 +1211,7 @@ function identity() { return loadJson('pm_identity', null); }
         // Capacités d'appel (feat:7) : conservées telles quelles
         // pour les autres appareils, jamais inventées.
         if (typeof d.calls === 'boolean') o.calls = d.calls;
+        if (typeof d.video === 'boolean') o.video = d.video;
         if (d.platform) o.platform = d.platform;
         if (typeof d.sdk === 'number') o.sdk = d.sdk;
         if (d.os) o.os = d.os;
@@ -1203,7 +1226,8 @@ function identity() { return loadJson('pm_identity', null); }
       return { id: deviceId(), pub: pub, feat: FEAT,
         name: caps.platform === 'ios' ? 'iPhone web' : 'Web',
         added: now, seen: now,
-        calls: caps.calls, platform: caps.platform,
+        calls: caps.calls, video: caps.video,
+        platform: caps.platform,
         sdk: caps.sdk, os: caps.os };
     }
     // Ré-annonce feat + capacités d'appel de cet appareil dans
@@ -1214,11 +1238,13 @@ function identity() { return loadJson('pm_identity', null); }
       var caps = myCallCaps();
       var changed = mine.feat < FEAT
         || mine.calls !== caps.calls
+        || mine.video !== caps.video
         || (mine.platform || '') !== caps.platform
         || (mine.sdk || 0) !== caps.sdk
         || (mine.os || '') !== caps.os;
       mine.feat = FEAT;
       mine.calls = caps.calls;
+      mine.video = caps.video;
       mine.platform = caps.platform;
       mine.sdk = caps.sdk;
       mine.os = caps.os;
@@ -1249,7 +1275,8 @@ function identity() { return loadJson('pm_identity', null); }
       var same = findDevice(devices, mine.id, null);
       if (same) {
         same.pub = mine.pub; same.feat = FEAT; same.name = mine.name;
-        same.calls = mine.calls; same.platform = mine.platform;
+        same.calls = mine.calls; same.video = mine.video;
+        same.platform = mine.platform;
         same.sdk = mine.sdk; same.os = mine.os;
         same.seen = Date.now();
         if (!same.added) same.added = same.seen;
@@ -3015,7 +3042,8 @@ var devices = devicesFromEntry(entry);
       await acceptResolvedKey(pseudo, resolved, false);
       var devices = devicesFromEntry(resolved.entry).map(function (d) {
         return { id: d.id, feat: d.feat, name: d.name || '',
-          calls: d.calls === true, platform: d.platform || '',
+          calls: d.calls === true, video: d.video === true,
+          platform: d.platform || '',
           sdk: d.sdk || 0, os: d.os || '', seen: d.seen || 0 };
       });
       return { pseudo: resolved.pseudo, exists: true,
@@ -3039,9 +3067,10 @@ var devices = devicesFromEntry(entry);
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
       var ts = signal.ts || Date.now();
+      var media = signal.media === 'video' ? 'video' : 'audio';
       var text = buildCallSignal({
         id: signal.id, kind: signal.kind, sdp: signal.sdp,
-        ts: ts, fromDev: deviceId()
+        ts: ts, fromDev: deviceId(), media: media
       });
       await assertOwnIdentityCurrent(true);
       var recipient = await resolveRecipient(to, true);
@@ -3061,12 +3090,14 @@ var devices = devicesFromEntry(entry);
       }
       if (!targets.length) {
         targets = recipient.devices.filter(function (d) {
-          return d.feat >= CALL_FEAT && d.calls === true;
+          return d.feat >= CALL_FEAT && d.calls === true
+            && (media !== 'video' || d.video === true);
         });
       }
       if (!targets.length) {
         throw WifiError(displayId(to)
-          + ' n\'a aucun appareil compatible avec les appels audio.');
+          + ' n\'a aucun appareil compatible avec les appels '
+          + (media === 'video' ? 'vidéo.' : 'audio.'));
       }
       var envelopes = [];
       for (var i = 0; i < targets.length; i++) {

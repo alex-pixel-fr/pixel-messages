@@ -172,9 +172,16 @@ button.link {
 .msg-meta.theirs { align-self: flex-start; }
 
 /* Médias dans les bulles */
-.bubble.media { padding: 6px; }
-.bubble.media img {
-  display: block; max-width: 100%; max-height: 320px;
+/* Apercu photo : taille reelle, ratio conserve. width/height
+   auto = jamais d'agrandissement ni de deformation ; la
+   boite max 260x340 borne les grandes photos en gardant
+   exactement leurs proportions (portrait comme paysage),
+   comme l'appli Android (PhotoPreview.fitSize). */
+.bubble.media { padding: 6px; width: fit-content; max-width: 88%; }
+.bubble.media img, .chat-photo {
+  display: block; width: auto; height: auto;
+  max-width: 260px; max-width: min(260px, 100%);
+  max-height: 340px; object-fit: contain;
   border-radius: 14px; cursor: pointer;
 }
 .bubble.media audio { display: block; width: 230px; max-width: 100%; }
@@ -235,16 +242,35 @@ button.link {
 .voice-note { font-size: 12px; padding: 4px 2px 2px; opacity: .9; line-height: 1.35; }
 .voice-audio-hidden { display: none; }
 .media-progress { font-size: 12px; padding: 4px 8px 2px; opacity: .85; }
+.photo-download {
+  display: block; border: none; background: transparent;
+  color: inherit; font-size: 14px; font-weight: 600;
+  padding: 8px 4px 2px; cursor: pointer; text-align: left;
+}
+.bubble.theirs .photo-download, .msg-request-bubble .photo-download {
+  color: #0b57d0;
+}
+@media (prefers-color-scheme: dark) {
+  .bubble.theirs .photo-download, .msg-request-bubble .photo-download {
+    color: #a8c7fa;
+  }
+}
 
 #photoOverlay {
   position: fixed; inset: 0; z-index: 50; background: rgba(0,0,0,.94);
   display: flex; align-items: center; justify-content: center;
 }
-#photoOverlay img { max-width: 100%; max-height: 100%; object-fit: contain; }
+#photoOverlay img { width: auto; height: auto; max-width: 100%; max-height: 100%; object-fit: contain; }
 #photoOverlayClose {
   position: absolute; top: calc(14px + env(safe-area-inset-top)); right: 14px;
   width: 42px; height: 42px; border-radius: 50%; border: none;
   background: rgba(255,255,255,.18); color: #fff; font-size: 18px; cursor: pointer;
+}
+#photoOverlayDownload {
+  position: absolute; top: calc(14px + env(safe-area-inset-top)); right: 68px;
+  height: 42px; border-radius: 999px; border: none; padding: 0 18px;
+  background: #0b57d0; color: #fff; font-size: 15px; font-weight: 600;
+  cursor: pointer;
 }
 
 /* Sélecteur d'emojis */
@@ -584,8 +610,10 @@ button.link {
   padding: 8px 12px; font-size: 15px; line-height: 1.35;
   white-space: pre-wrap; word-break: break-word;
 }
-.msg-request-bubble img {
-  display: block; max-width: 220px; max-height: 220px;
+.msg-request-bubble img, .req-photo {
+  display: block; width: auto; height: auto;
+  max-width: 240px; max-width: min(240px, 100%);
+  max-height: 320px; object-fit: contain;
   border-radius: 10px; cursor: pointer;
 }
 .msg-request-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 0 64px; }
@@ -669,6 +697,24 @@ header,#composer,.card,.bubble.theirs,#tabs button,.story-tile{
   font-variant-numeric: tabular-nums; color: rgba(255,255,255,.85);
 }
 #callRemoteAudio { display: none; }
+/* Appels video : image distante plein ecran derriere la
+   carte, retour camera en vignette (miroir si camera avant). */
+#callRemoteVideo {
+  position: fixed; inset: 0; width: 100%; height: 100%;
+  object-fit: cover; background: #081426;
+}
+#callLocalVideo {
+  position: fixed; right: 16px; bottom: 150px; z-index: 2;
+  width: 104px; height: 140px; object-fit: cover;
+  border-radius: 16px; border: 1px solid rgba(255,255,255,.55);
+  background: #10203c;
+}
+#callLocalVideo.mirror { transform: scaleX(-1); }
+#callOverlay.video-call #callAvatar { display: none; }
+#callOverlay.video-call #callCard {
+  position: relative; z-index: 1;
+  text-shadow: 0 1px 8px rgba(0,0,0,.65);
+}
 #callActions {
   display: flex; gap: 12px; justify-content: center;
   flex-wrap: wrap; margin-top: 26px;

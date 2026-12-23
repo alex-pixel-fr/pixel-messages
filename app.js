@@ -73,6 +73,63 @@
   }
   function busy(on) { $('busy').classList.toggle('hidden', !on); }
 
+  // ---------- Telecharger une image dans Telechargements ----------
+  // Photo recue ou envoyee : bouton sous la photo dans la bulle
+  // et bouton en plein ecran. Blob + a[download] : le fichier
+  // arrive dans le dossier Telechargements du navigateur
+  // (Fichiers > Telechargements sur iPhone). Nom date du
+  // message, extension du format reel de la data URL.
+  function photoDownloadName(dataUrl, date) {
+    var m = /^data:image\/([a-z0-9.+-]+)/i.exec(dataUrl || '');
+    var ext = m ? m[1].toLowerCase() : 'jpeg';
+    if (ext === 'jpeg') ext = 'jpg';
+    if (['jpg', 'png', 'gif', 'webp'].indexOf(ext) < 0) ext = 'jpg';
+    var ms = Number(date);
+    if (!ms || ms <= 0) return 'pixel-messages.' + ext;
+    var d = new Date(ms);
+    if (isNaN(d.getTime())) return 'pixel-messages.' + ext;
+    function pad(n) { return ('0' + n).slice(-2); }
+    return 'pixel-messages-' + d.getFullYear()
+      + pad(d.getMonth() + 1) + pad(d.getDate()) + '-'
+      + pad(d.getHours()) + pad(d.getMinutes()) + pad(d.getSeconds())
+      + '.' + ext;
+  }
+  function downloadPhoto(dataUrl, date) {
+    if (!dataUrl) { toast('Photo introuvable.'); return; }
+    var name = photoDownloadName(dataUrl, date);
+    try {
+      var mimeMatch = /^data:([^;,]+)/.exec(dataUrl);
+      var blob = new Blob([PM.dataUrlBytes(dataUrl)], {
+        type: mimeMatch ? mimeMatch[1] : 'image/jpeg'
+      });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = url;
+      a.download = name;
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(function () {
+        if (a.parentNode) a.parentNode.removeChild(a);
+        URL.revokeObjectURL(url);
+      }, 4000);
+      toast('Photo téléchargée : ' + name
+        + ' (dossier Téléchargements)');
+    } catch (e) {
+      var opened = window.open(dataUrl, '_blank');
+      toast(opened
+        ? 'Photo ouverte : utilise le menu du navigateur '
+          + 'pour l\'enregistrer.'
+        : 'Téléchargement impossible sur ce navigateur.');
+    }
+  }
+  var photoOverlayDate = 0;
+  function openPhotoOverlay(dataUrl, date) {
+    photoOverlayDate = Number(date) || 0;
+    $('photoOverlayImg').src = dataUrl;
+    $('photoOverlay').classList.remove('hidden');
+  }
+
   // ---------- Profils 2.0 (nom d'affichage + photo) ----------
   function contactName(pseudo) {
     return client.customNameFor(pseudo)
@@ -187,6 +244,8 @@
     // Engrenage Paramètres à l'accueil (liste des discussions).
     $('settingsBtn').classList.toggle('hidden', view !== 'list' && view !== 'friends');
     $('callBtn').classList.toggle('hidden', view !== 'chat');
+    $('videoCallBtn').classList.toggle('hidden',
+      view !== 'chat');
     $('infoBtn').classList.toggle('hidden', view !== 'chat');
     $('notifBellBtn').classList.toggle('hidden', view === 'chat');
     if (view === 'info') {
@@ -711,8 +770,12 @@
       || displayId(req.pseudo);
     var bubbles = req.msgs.map(function (m) {
       if (m.kind === 'photo' && m.media) {
-        return '<div class="msg-request-bubble"><img class="req-photo" src="'
-          + esc(m.media) + '" alt="Photo"></div>';
+        return '<div class="msg-request-bubble">'
+          + '<img class="req-photo" data-date="' + (m.date || 0)
+          + '" src="' + esc(m.media) + '" alt="Photo">'
+          + '<button type="button" class="photo-download" '
+          + 'data-photo-download data-date="' + (m.date || 0) + '">'
+          + 'Télécharger</button></div>';
       }
       if (m.kind === 'voice') {
         return '<div class="msg-request-bubble">Message vocal'
@@ -788,8 +851,7 @@
     Array.prototype.forEach.call(
       root.querySelectorAll('.req-photo'), function (img) {
         img.addEventListener('click', function () {
-          $('photoOverlayImg').src = img.src;
-          $('photoOverlay').classList.remove('hidden');
+          openPhotoOverlay(img.src, img.getAttribute('data-date'));
         });
       });
   }
@@ -1230,8 +1292,12 @@
       ? '<div class="media-progress">' + esc(mediaProgress[m.id]) + '</div>' : '';
     var inner;
     if (m.kind === 'photo' && m.media) {
-      inner = '<img class="chat-photo" src="' + esc(m.media)
-        + '" alt="Photo" loading="lazy">' + progress;
+      inner = '<img class="chat-photo" data-date="' + (m.date || 0)
+        + '" src="' + esc(m.media)
+        + '" alt="Photo" loading="lazy">'
+        + '<button type="button" class="photo-download" '
+        + 'data-photo-download data-date="' + (m.date || 0) + '">'
+        + 'Télécharger</button>' + progress;
       return '<div class="bubble media ' + cls
         + (m.pending ? ' pending' : '') + '">' + inner + '</div>';
     }
@@ -1278,8 +1344,7 @@
     Array.prototype.forEach.call(
       document.querySelectorAll('.chat-photo'), function (img) {
         img.addEventListener('click', function () {
-          $('photoOverlayImg').src = img.src;
-          $('photoOverlay').classList.remove('hidden');
+          openPhotoOverlay(img.src, img.getAttribute('data-date'));
         });
       });
     // Stable : bas seulement si on y etait deja, sinon position
@@ -1809,7 +1874,12 @@
     startPolling();
   }
 
-  // ---------- Appels audio WebRTC (feat:7) ----------
+  // ---------- Appels audio/video WebRTC (feat:7) ----------
+  // Video : media:"video" CALL1 + devices[].video (crypto.js),
+  // camera avant par defaut, bascule avant/arriere par
+  // replaceTrack, coupure camera = track.enabled=false.
+  // Reponse audio seule a une offer video = downgrade signale
+  // des deux cotes, jamais silencieux.
   // Signalisation chiffrée E2E CALL1 via la boîte existante
   // (crypto.js), SDP non-trickle (ICE complet, timeout 3 s),
   // STUN Cloudflare, pas de TURN : certains NAT symétriques
@@ -1825,6 +1895,9 @@
     return client.myCallCaps ? client.myCallCaps()
       : PM.detectCallCaps();
   }
+  function callMedia(c) {
+    return c && c.video ? 'video' : 'audio';
+  }
   function setCallStatus(text) {
     $('callStatus').textContent = text;
   }
@@ -1834,6 +1907,16 @@
       return;
     }
     $('callOverlay').classList.remove('hidden');
+    $('callOverlay').classList.toggle('video-call', !!call.video);
+    $('callRemoteVideo').classList.toggle('hidden', !call.video);
+    $('callLocalVideo').classList.toggle('hidden',
+      !call.video || !call.localStream || !call.cameraOn);
+    if (call.video && call.localStream
+        && $('callLocalVideo').srcObject !== call.localStream) {
+      $('callLocalVideo').srcObject = call.localStream;
+    }
+    $('callLocalVideo').classList.toggle('mirror',
+      call.facing !== 'environment');
     $('callName').textContent = titleFor(call.peer);
     $('callPeerId').textContent = displayId(call.peer);
     fillAvatarEl($('callAvatar'), contactName(call.peer), call.peer,
@@ -1852,13 +1935,26 @@
     $('callMuteBtn').setAttribute('aria-pressed',
       call.muted ? 'true' : 'false');
     $('callMuteBtn').classList.toggle('muted', !!call.muted);
+    var showCam = !incoming && !!call.video
+      && !!call.localStream && !call.downgraded;
+    $('callCameraBtn').classList.toggle('hidden', !showCam);
+    $('callSwitchBtn').classList.toggle('hidden', !showCam);
+    $('callCameraBtn').textContent = call.cameraOn
+      ? 'Couper la caméra' : 'Réactiver la caméra';
+    $('callCameraBtn').setAttribute('aria-pressed',
+      call.cameraOn ? 'false' : 'true');
     $('callDuration').textContent =
       (call.state === 'active' && call.startedAt)
         ? fmtDur((Date.now() - call.startedAt) / 1000) : '';
   }
-  function showCallNotice(peer, message) {
+  function showCallNotice(peer, message, offerAudio) {
     callNoticePeer = peer;
     $('callNoticeText').textContent = message;
+    document.querySelector('#callNoticeCard h2').textContent =
+      offerAudio ? 'Appel vidéo impossible'
+        : 'Appel audio impossible';
+    $('callNoticeAudioBtn').classList.toggle('hidden',
+      !offerAudio);
     $('callNoticeOverlay').classList.remove('hidden');
   }
   function hideCallNotice() {
@@ -1929,13 +2025,18 @@
     var audio = $('callRemoteAudio');
     try { audio.pause(); } catch (e) {}
     audio.srcObject = null;
+    ['callRemoteVideo', 'callLocalVideo'].forEach(function (id) {
+      var v = $(id);
+      try { v.pause(); } catch (e) {}
+      v.srcObject = null;
+    });
     renderCallUi();
     if (message) toast(message, 6000);
   }
   function failCall(c, message) {
     if (!c || call !== c) return;
     sendCallSignalQuiet(c.peer,
-      { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+      { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
     cleanupCall(c, message);
   }
   function startCallDurationTimer(c) {
@@ -1995,6 +2096,20 @@
         try { stream.addTrack(ev.track); } catch (e) {}
       }
       c.remoteStream = stream;
+      if (ev.track && ev.track.kind === 'video') {
+        var video = $('callRemoteVideo');
+        if (video.srcObject !== stream) {
+          video.srcObject = stream;
+        }
+        var audioEl = $('callRemoteAudio');
+        try { audioEl.pause(); } catch (e) {}
+        audioEl.srcObject = null;
+        var pv = video.play();
+        if (pv && pv.catch) pv.catch(function () {});
+        renderCallUi();
+        return;
+      }
+      if ($('callRemoteVideo').srcObject) return;
       var audio = $('callRemoteAudio');
       if (audio.srcObject !== stream) audio.srcObject = stream;
       var played = audio.play();
@@ -2033,22 +2148,34 @@
       pc.addEventListener('icegatheringstatechange', check);
     });
   }
-  async function getCallStream() {
+  async function getCallStream(video, facing) {
+    var audio = {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    };
     try {
       return await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
-        }
+        audio: audio,
+        video: video ? {
+          facingMode: { ideal: facing || 'user' },
+          width: { ideal: 640 }, height: { ideal: 480 }
+        } : false
       });
     } catch (e) {
       if (e && (e.name === 'OverconstrainedError'
           || e.name === 'ConstraintNotSatisfiedError')) {
-        return navigator.mediaDevices.getUserMedia({ audio: true });
+        return navigator.mediaDevices.getUserMedia({
+          audio: true, video: !!video });
       }
       throw e;
     }
+  }
+  function isCameraError(e) {
+    return e && (e.name === 'NotAllowedError'
+      || e.name === 'SecurityError'
+      || e.name === 'NotFoundError'
+      || e.name === 'NotReadableError');
   }
   function callMicErrorMessage(e, answering) {
     if (e && (e.name === 'NotAllowedError'
@@ -2061,7 +2188,7 @@
     }
     return null;
   }
-  async function startCall(peer) {
+  async function startCall(peer, video) {
     if (!peer) return;
     if (call) {
       toast('Tu es déjà en appel avec ' + titleFor(call.peer) + '.');
@@ -2071,8 +2198,10 @@
       toast('Termine d\'abord ton message vocal.');
       return;
     }
-    if (!myCallCaps().calls) {
-      showCallNotice(peer, 'Les appels audio ne sont pas '
+    if (!myCallCaps().calls
+        || (video && !myCallCaps().video)) {
+      showCallNotice(peer, 'Les appels '
+        + (video ? 'vidéo' : 'audio') + ' ne sont pas '
         + 'disponibles dans ce navigateur (WebRTC ou micro '
         + 'absent, ou page non sécurisée). Ouvre Pixel Messages '
         + 'en https dans un navigateur récent, ou envoie un '
@@ -2096,6 +2225,18 @@
         + 'quand son compte existera.');
       return;
     }
+    if (video && !info.support.canVideoCall) {
+      showCallNotice(peer, titleFor(peer)
+        + ' ne peut pas recevoir d\'appel vidéo : aucun de '
+        + 'ses appareils n\'a Pixel Messages à jour avec '
+        + 'les appels vidéo et une caméra (Android 6 '
+        + 'minimum côté Android). '
+        + (info.support.canCall
+          ? 'Tu peux l\'appeler en audio à la place.'
+          : 'Envoie-lui un message vocal à la place.'),
+        info.support.canCall);
+      return;
+    }
     if (!info.support.canCall) {
       showCallNotice(peer,
         callUnsupportedMessage(peer, info.support));
@@ -2105,14 +2246,28 @@
       id: newId(), peer: info.pseudo || peer, peerDev: '',
       direction: 'out', state: 'calling', pc: null,
       localStream: null, remoteStream: null, muted: false,
+      video: !!video, cameraOn: true, facing: 'user',
+      downgraded: false,
       startedAt: 0, offerSent: false, offerAttempted: false,
       cancelled: false, known: true
     };
     call = c;
-    setCallStatus('Appel de ' + titleFor(c.peer) + '…');
+    setCallStatus((video ? 'Appel vidéo de ' : 'Appel de ')
+      + titleFor(c.peer) + '…');
     renderCallUi();
     try {
-      c.localStream = await getCallStream();
+      try {
+        c.localStream = await getCallStream(c.video, c.facing);
+      } catch (e) {
+        if (c.video && isCameraError(e)) {
+          cleanupCall(c);
+          showCallNotice(peer, 'Caméra refusée ou absente : '
+            + 'pas d\'appel vidéo. Tu peux appeler '
+            + titleFor(peer) + ' en audio à la place.', true);
+          return;
+        }
+        throw e;
+      }
       if (call !== c) { stopCallTracks(c); return; }
       renderCallUi();
       var pc = createCallPeer(c);
@@ -2120,26 +2275,27 @@
         pc.addTrack(t, c.localStream);
       });
       var offer = await pc.createOffer(
-        { offerToReceiveAudio: true });
+        { offerToReceiveAudio: true,
+          offerToReceiveVideo: !!c.video });
       await pc.setLocalDescription(offer);
       await waitIceGathering(pc);
       if (call !== c) return;
       setCallStatus('Sonnerie chez ' + titleFor(c.peer) + '…');
       c.offerAttempted = true;
       await client.sendCallSignal(c.peer, {
-        id: c.id, kind: 'offer',
+        id: c.id, kind: 'offer', media: callMedia(c),
         sdp: pc.localDescription.sdp, ts: Date.now()
       });
       c.offerSent = true;
       if (call !== c) {
         sendCallSignalQuiet(c.peer,
-          { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+          { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
         return;
       }
       c.ringTimer = setTimeout(function () {
         if (call === c && c.state === 'calling') {
           sendCallSignalQuiet(c.peer,
-            { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+            { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
           cleanupCall(c,
             'Pas de réponse de ' + titleFor(c.peer) + '.');
         }
@@ -2149,7 +2305,7 @@
       if (call !== c) return;
       if (c.offerAttempted) {
         sendCallSignalQuiet(c.peer,
-          { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+          { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
       }
       cleanupCall(c, callMicErrorMessage(e, false)
         || e.message || 'Appel impossible.');
@@ -2164,13 +2320,15 @@
     if (call) {
       if (call.id === sig.id) return; // doublon de la même offre
       sendCallSignalQuiet(entry.from,
-        { id: sig.id, kind: 'busy', ts: Date.now() },
+        { id: sig.id, kind: 'busy', ts: Date.now(),
+          media: sig.media },
         entry.fromDev);
       return;
     }
     if (!myCallCaps().calls) {
       sendCallSignalQuiet(entry.from,
-        { id: sig.id, kind: 'decline', ts: Date.now() },
+        { id: sig.id, kind: 'decline', ts: Date.now(),
+          media: sig.media },
         entry.fromDev);
       toast('Appel de ' + titleFor(entry.from) + ' refusé : '
         + 'appels non disponibles dans ce navigateur.');
@@ -2181,11 +2339,14 @@
       peerDev: entry.fromDev || sig.fromDev || '',
       direction: 'in', state: 'ringing', pc: null,
       localStream: null, remoteStream: null, muted: false,
+      video: sig.media === 'video', cameraOn: true,
+      facing: 'user', downgraded: false,
       startedAt: 0, offerSdp: sig.sdp,
       known: entry.known !== false, cancelled: false
     };
     call = c;
-    setCallStatus('Appel audio entrant');
+    setCallStatus(c.video ? 'Appel vidéo entrant'
+      : 'Appel audio entrant');
     renderCallUi();
     if (navigator.vibrate) {
       try { navigator.vibrate([300, 150, 300]); } catch (e) {}
@@ -2218,7 +2379,8 @@
       // l'appareil qui a répondu.
       if (sig.kind === 'answer') {
         sendCallSignalQuiet(entry.from,
-          { id: sig.id, kind: 'end', ts: Date.now() },
+          { id: sig.id, kind: 'end', ts: Date.now(),
+            media: sig.media },
           entry.fromDev);
       }
       return;
@@ -2231,13 +2393,25 @@
         // le libérer sans toucher à l'appel en cours.
         if (entry.fromDev && entry.fromDev !== c.peerDev) {
           sendCallSignalQuiet(c.peer,
-            { id: c.id, kind: 'end', ts: Date.now() },
+            { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) },
             entry.fromDev);
         }
         return;
       }
       c.peerDev = entry.fromDev || sig.fromDev || c.peerDev;
       c.state = 'connecting';
+      if (c.video && (sig.media !== 'video'
+          || !/(^|\n)m=video /.test(sig.sdp || ''))) {
+        c.downgraded = true;
+        c.cameraOn = false;
+        if (c.localStream) {
+          c.localStream.getVideoTracks().forEach(function (t) {
+            t.enabled = false;
+          });
+        }
+        toast(titleFor(c.peer) + ' répond en audio seule '
+          + '(caméra indisponible ou refusée chez lui).', 6000);
+      }
       clearTimeout(c.ringTimer);
       setCallStatus('Connexion…');
       renderCallUi();
@@ -2285,7 +2459,18 @@
     renderCallUi();
     armCallConnectTimeout(c);
     try {
-      c.localStream = await getCallStream();
+      try {
+        c.localStream = await getCallStream(c.video, c.facing);
+      } catch (e) {
+        if (!c.video || !isCameraError(e)) throw e;
+        // Camera refusee/absente : reponse audio seule,
+        // signalee par l'answer media:"audio".
+        c.video = false;
+        c.downgraded = true;
+        toast('Caméra indisponible : réponse en audio seule.',
+          6000);
+        c.localStream = await getCallStream(false);
+      }
       if (call !== c) { stopCallTracks(c); return; }
       renderCallUi();
       var pc = createCallPeer(c);
@@ -2299,12 +2484,12 @@
       await waitIceGathering(pc);
       if (call !== c) return;
       await client.sendCallSignal(c.peer, {
-        id: c.id, kind: 'answer',
+        id: c.id, kind: 'answer', media: callMedia(c),
         sdp: pc.localDescription.sdp, ts: Date.now()
       }, c.peerDev);
       if (call !== c) {
         sendCallSignalQuiet(c.peer,
-          { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+          { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
         return;
       }
       renderCallUi();
@@ -2314,7 +2499,7 @@
       var micMsg = callMicErrorMessage(e, true);
       sendCallSignalQuiet(c.peer, {
         id: c.id, kind: micMsg ? 'decline' : 'end',
-        ts: Date.now()
+        ts: Date.now(), media: callMedia(c)
       }, c.peerDev);
       cleanupCall(c, micMsg
         || ('Impossible de répondre : '
@@ -2325,7 +2510,7 @@
     var c = call;
     if (!c) return;
     sendCallSignalQuiet(c.peer,
-      { id: c.id, kind: 'decline', ts: Date.now() }, c.peerDev);
+      { id: c.id, kind: 'decline', ts: Date.now(), media: callMedia(c) }, c.peerDev);
     cleanupCall(c);
   }
   function hangupCall() {
@@ -2339,9 +2524,57 @@
     if (c.offerSent || c.direction === 'in'
         || c.state === 'active' || c.state === 'connecting') {
       sendCallSignalQuiet(c.peer,
-        { id: c.id, kind: 'end', ts: Date.now() }, c.peerDev);
+        { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
     }
     cleanupCall(c);
+  }
+  function toggleCallCamera() {
+    if (!call || !call.localStream || !call.video) return;
+    call.cameraOn = !call.cameraOn;
+    call.localStream.getVideoTracks().forEach(function (t) {
+      t.enabled = call.cameraOn;
+    });
+    renderCallUi();
+  }
+  async function switchCallCamera() {
+    var c = call;
+    if (!c || !c.localStream || !c.video) return;
+    var target = c.facing === 'user' ? 'environment' : 'user';
+    try {
+      var ns = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { exact: target },
+          width: { ideal: 640 }, height: { ideal: 480 } }
+      });
+      var nt = ns.getVideoTracks()[0];
+      if (!nt) throw new Error('pas de caméra');
+      var sender = null;
+      if (c.pc && c.pc.getSenders) {
+        c.pc.getSenders().forEach(function (sn) {
+          if (sn.track && sn.track.kind === 'video') sender = sn;
+        });
+      }
+      if (sender && sender.replaceTrack) {
+        await sender.replaceTrack(nt);
+      } else if (c.pc) {
+        nt.stop();
+        throw new Error('replaceTrack absent');
+      }
+      c.localStream.getVideoTracks().forEach(function (t) {
+        c.localStream.removeTrack(t);
+        t.stop();
+      });
+      nt.enabled = c.cameraOn;
+      c.localStream.addTrack(nt);
+      c.facing = target;
+      $('callLocalVideo').srcObject = c.localStream;
+      toast(target === 'user' ? 'Caméra avant'
+        : 'Caméra arrière');
+      renderCallUi();
+    } catch (e) {
+      toast('Impossible de retourner la caméra sur cet '
+        + 'appareil.');
+    }
   }
   function toggleCallMute() {
     if (!call || !call.localStream) return;
@@ -3472,9 +3705,25 @@ client.markSent(openPseudo, id);
   $('recordCancelBtn').addEventListener('click', function () {
     finishRecording(true);
   });
-  $('photoOverlay').addEventListener('click', function () {
+  $('photoOverlay').addEventListener('click', function (e) {
+    if (e.target && e.target.id === 'photoOverlayDownload') return;
     $('photoOverlay').classList.add('hidden');
     $('photoOverlayImg').removeAttribute('src');
+  });
+  $('photoOverlayDownload').addEventListener('click', function () {
+    downloadPhoto($('photoOverlayImg').src, photoOverlayDate);
+  });
+  // Boutons Telecharger des bulles : delegation, marche pour
+  // toute bulle photo (discussion, demande, groupe) sans
+  // rebranchement a chaque rendu.
+  document.addEventListener('click', function (e) {
+    var btn = e.target && e.target.closest
+      ? e.target.closest('.photo-download') : null;
+    if (!btn) return;
+    var bubble = btn.parentNode;
+    var img = bubble ? bubble.querySelector('img') : null;
+    downloadPhoto(img ? img.src : '',
+      btn.getAttribute('data-date'));
   });
   $('composerText').addEventListener('input', autoGrow);
   $('composerText').addEventListener('keydown', function (e) {
@@ -3734,8 +3983,21 @@ client.markSent(openPseudo, id);
     toast('Nom personnalisé enregistré juste pour toi.');
   });
   $('callBtn').addEventListener('click', function () {
-    startCall(openPseudo);
+    startCall(openPseudo, false);
   });
+  $('videoCallBtn').addEventListener('click', function () {
+    startCall(openPseudo, true);
+  });
+  $('callCameraBtn').addEventListener('click',
+    toggleCallCamera);
+  $('callSwitchBtn').addEventListener('click',
+    switchCallCamera);
+  $('callNoticeAudioBtn').addEventListener('click',
+    function () {
+      var peer = callNoticePeer;
+      hideCallNotice();
+      if (peer) startCall(peer, false);
+    });
   $('callAcceptBtn').addEventListener('click', acceptCall);
   $('callDeclineBtn').addEventListener('click', declineCall);
   $('callHangupBtn').addEventListener('click', hangupCall);
@@ -3826,7 +4088,8 @@ client.markSent(openPseudo, id);
     if (call && (call.state === 'active'
         || call.state === 'connecting' || call.offerSent)) {
       sendCallSignalQuiet(call.peer,
-        { id: call.id, kind: 'end', ts: Date.now() },
+        { id: call.id, kind: 'end', ts: Date.now(),
+          media: callMedia(call) },
         call.peerDev);
     }
   });
