@@ -3303,10 +3303,18 @@ var devices = devicesFromEntry(entry);
       // Source principale : annuaire complet du serveur depuis le
       // debut, y compris comptes jamais publies dans find/index
       // et utilisateurs crees par l'admin avant ce correctif.
-      try {
-        var all = await getPrimaryJson('admin/users');
-        ((all && all.users) || []).forEach(remember);
-      } catch (e) {}
+      var serverListOk = false;
+      for (var attempt = 0; attempt < 4 && !serverListOk; attempt++) {
+        try {
+          var all = await getPrimaryJson('admin/users');
+          if (all && Array.isArray(all.users)) {
+            all.users.forEach(remember); serverListOk = true;
+          }
+        } catch (e) {
+          if (attempt < 3) await new Promise(function (r) {
+            setTimeout(r, 700 * (attempt + 1)); });
+        }
+      }
       // Fusion ancien index (comptes pas encore migres) + connus.
       var candidates = [ADMIN_PSEUDO];
       try {
@@ -3340,6 +3348,7 @@ var devices = devicesFromEntry(entry);
         if (b.pseudo === ADMIN_PSEUDO) return 1;
         return a.pseudo < b.pseudo ? -1 : 1;
       });
+      out.serverListOk = serverListOk;
       return out;
     }
     async function adminCreateUser(rawPseudo, code, displayName) {

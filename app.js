@@ -2956,7 +2956,7 @@ client.markSent(openPseudo, id);
     busy(true);
     try {
       var users = await client.adminListUsers();
-      $('adminStatus').textContent = users.length + ' utilisateur(s) sur le serveur.';
+      $('adminStatus').textContent = users.length + ' utilisateur(s) sur le serveur.' + (users.serverListOk === false ? ' Liste incomplète, touche Actualiser.' : '');
       $('adminUsers').innerHTML = users.map(function (u) {
         var label = '@' + u.pseudo
           + (u.name ? ' · ' + u.name : '')
