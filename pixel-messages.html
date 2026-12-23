@@ -759,6 +759,485 @@ header,#composer,.card,.bubble.theirs,#tabs button,.story-tile{
   #callNoticeCard { background: #211f26; color: #e6e0e9; }
 }
 
+/* ============================================================
+   Liquid Glass v2 — rendu uniquement (aucun JS, aucun protocole)
+   Fond ambiant coloré pour que le verre ait quelque chose à
+   réfracter, surfaces translucides + reflet supérieur, ombres
+   douces. S'applique aux copies iPhone PWA, PC et test.
+   ============================================================ */
+:root {
+  --lg-glass: linear-gradient(135deg, rgba(255,255,255,.68), rgba(255,255,255,.34));
+  --lg-glass-strong: linear-gradient(135deg, rgba(255,255,255,.82), rgba(255,255,255,.52));
+  --lg-border: rgba(255,255,255,.65);
+  --lg-shadow: inset 0 1px 0 rgba(255,255,255,.85),
+    inset 0 -1px 0 rgba(255,255,255,.25), 0 10px 32px rgba(31,52,110,.13);
+  --lg-blur: blur(24px) saturate(190%);
+  --lg-blue: linear-gradient(135deg, rgba(26,115,232,.94), rgba(11,87,208,.86));
+}
+html { -webkit-text-size-adjust: 100%; }
+body { background: #e9eff9; min-height: 100dvh; }
+body::before {
+  content: ""; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(560px 420px at 8% -6%, rgba(66,133,244,.34), transparent 65%),
+    radial-gradient(520px 420px at 102% 12%, rgba(233,30,99,.18), transparent 65%),
+    radial-gradient(620px 520px at 50% 108%, rgba(52,199,123,.20), transparent 65%),
+    linear-gradient(180deg, #f2f6fd 0%, #e6edf9 55%, #eef3fb 100%);
+}
+button { -webkit-tap-highlight-color: transparent; }
+button:focus-visible, input:focus-visible, textarea:focus-visible,
+#convList li:focus-visible {
+  outline: 3px solid rgba(26,115,232,.55); outline-offset: 2px;
+}
+
+/* --- Barre du haut : pilule de verre flottante --- */
+#topbar {
+  top: calc(8px + env(safe-area-inset-top));
+  margin: 8px 12px 2px; padding: 8px 10px;
+  border-radius: 26px; border: 1px solid var(--lg-border);
+  background: var(--lg-glass);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: var(--lg-shadow);
+}
+#title { font-size: 20px; letter-spacing: -.02em; }
+#subtitle { font-size: 12.5px; }
+.icon-btn {
+  width: 38px; height: 38px; flex: none; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: transform .15s ease, background .15s ease;
+}
+.icon-btn:active { transform: scale(.92); }
+.round-action {
+  background: linear-gradient(135deg, rgba(211,227,253,.9), rgba(168,199,250,.55));
+  border: 1px solid rgba(255,255,255,.7);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 4px 14px rgba(11,87,208,.16);
+}
+#backBtn, #notifBellBtn, #settingsBtn {
+  background: rgba(255,255,255,.38); border: 1px solid rgba(255,255,255,.55);
+}
+main { padding: 12px 16px 20px; }
+
+/* --- Cartes, champs, boutons --- */
+.card {
+  border-radius: 28px; border: 1px solid var(--lg-border);
+  background: var(--lg-glass);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: var(--lg-shadow);
+}
+.hero img {
+  border-radius: 24px;
+  box-shadow: 0 14px 34px rgba(11,87,208,.28), inset 0 1px 0 rgba(255,255,255,.6);
+}
+input[type="text"], input[type="password"] {
+  border-radius: 16px; border: 1px solid rgba(120,140,180,.35);
+  background: rgba(255,255,255,.62);
+  box-shadow: inset 0 1px 3px rgba(31,52,110,.08);
+  transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
+}
+input[type="text"]:focus, input[type="password"]:focus {
+  border-color: rgba(26,115,232,.75); background: rgba(255,255,255,.9);
+  box-shadow: 0 0 0 4px rgba(26,115,232,.16);
+}
+button.primary, .friend-btn, #storyViewersClose {
+  background: var(--lg-blue); border: 1px solid rgba(255,255,255,.35);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px rgba(11,87,208,.30);
+  transition: transform .15s ease, filter .15s ease;
+}
+button.primary:active, .friend-btn:active { transform: scale(.98); filter: brightness(1.06); }
+button.danger {
+  background: linear-gradient(135deg, rgba(217,48,37,.94), rgba(179,38,30,.88));
+  border: 1px solid rgba(255,255,255,.35);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.4), 0 8px 22px rgba(179,38,30,.28);
+}
+.friend-btn.secondary {
+  background: linear-gradient(135deg, rgba(211,227,253,.92), rgba(168,199,250,.6));
+  color: #0b57d0;
+}
+#installHint {
+  margin: 12px 12px 0; border-radius: 22px;
+  border: 1px solid var(--lg-border); background: var(--lg-glass-strong);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: var(--lg-shadow);
+}
+
+/* --- Discussions / Amis : onglets segmentés en verre --- */
+.tabs {
+  gap: 4px; padding: 4px; border-radius: 999px;
+  border: 1px solid var(--lg-border); background: var(--lg-glass);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: var(--lg-shadow);
+}
+.tab {
+  background: transparent; color: #3c4a63; padding: 10px 14px;
+  transition: transform .15s ease, background .15s ease, color .15s ease;
+}
+.tab.active {
+  background: var(--lg-blue); color: #fff;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 6px 16px rgba(11,87,208,.30);
+}
+.tab:active { transform: scale(.97); }
+
+/* Stories : la tuile redevient transparente (le verre la cassait),
+   seul l'anneau porte la couleur. */
+.story-tile {
+  background: transparent; border: none; box-shadow: none;
+  -webkit-backdrop-filter: none; backdrop-filter: none;
+}
+.story-ring {
+  background: conic-gradient(from 210deg, #1a73e8, #e91e63, #f9ab00, #1a73e8);
+  box-shadow: 0 6px 16px rgba(26,115,232,.25);
+}
+.story-add-ring { background: transparent; box-shadow: none; }
+.conv-story-ring {
+  background: conic-gradient(from 210deg, #1a73e8, #e91e63, #1a73e8);
+}
+
+/* --- Liste des discussions : cartes de verre --- */
+#convList { display: flex; flex-direction: column; gap: 8px; }
+#convList li {
+  padding: 11px 12px; border-radius: 24px;
+  border: 1px solid var(--lg-border); background: var(--lg-glass);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.8), 0 6px 20px rgba(31,52,110,.09);
+  transition: transform .15s ease, background .15s ease;
+}
+#convList li:active { background: var(--lg-glass-strong); transform: scale(.99); }
+.avatar {
+  background: linear-gradient(135deg, #4285f4, #0b57d0);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 5px 14px rgba(11,87,208,.28);
+}
+.conv-name { letter-spacing: -.01em; }
+.unread, .count-circle {
+  background: var(--lg-blue);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 4px 10px rgba(11,87,208,.32);
+}
+.badge-wifi {
+  background: rgba(211,227,253,.75); border: 1px solid rgba(255,255,255,.65);
+}
+.conv-delete {
+  background: rgba(255,255,255,.55); border: 1px solid rgba(255,255,255,.6);
+}
+.empty {
+  border-radius: 28px; border: 1px dashed rgba(120,140,180,.4);
+  background: rgba(255,255,255,.35);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+}
+.fab {
+  border-radius: 999px; border: 1px solid rgba(255,255,255,.7);
+  background: linear-gradient(135deg, rgba(194,231,255,.88), rgba(140,200,250,.62));
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 12px 30px rgba(11,87,208,.26);
+  transition: transform .15s ease;
+}
+.fab:active { transform: scale(.96); }
+
+/* --- Conversation : bulles de verre --- */
+#messages { gap: 5px; padding-top: 6px; }
+.bubble {
+  border-radius: 22px; padding: 10px 15px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.55), 0 5px 16px rgba(31,52,110,.10);
+}
+.bubble.mine {
+  background: var(--lg-blue); border: 1px solid rgba(255,255,255,.28);
+  border-bottom-right-radius: 7px;
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 7px 20px rgba(11,87,208,.26);
+}
+.bubble.theirs {
+  background: var(--lg-glass-strong); border: 1px solid var(--lg-border);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  border-bottom-left-radius: 7px;
+}
+.bubble.media { padding: 6px; }
+.bubble.media img, .chat-photo { border-radius: 16px; }
+.msg-request-bubble {
+  background: var(--lg-glass-strong); border: 1px solid var(--lg-border);
+  border-radius: 18px; border-bottom-left-radius: 6px;
+}
+
+/* Compositeur : pilule de verre flottante au-dessus des messages */
+#composer {
+  bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 9;
+  gap: 2px; align-items: center; margin: 4px 0 0; padding: 6px;
+  border-radius: 30px; border: 1px solid var(--lg-border);
+  background: var(--lg-glass);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: var(--lg-shadow);
+}
+.composer-btn {
+  width: 40px; height: 44px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  transition: transform .15s ease, background .15s ease;
+}
+.composer-btn:active { transform: scale(.9); background: rgba(211,227,253,.8); }
+#composerText {
+  border-radius: 24px; border: 1px solid rgba(120,140,180,.30);
+  background: rgba(255,255,255,.66); padding: 11px 15px;
+  box-shadow: inset 0 1px 3px rgba(31,52,110,.07);
+}
+#composerText:focus {
+  border-color: rgba(26,115,232,.7); background: rgba(255,255,255,.92);
+  box-shadow: 0 0 0 4px rgba(26,115,232,.15);
+}
+#sendBtn {
+  width: 46px; height: 46px; background: var(--lg-blue);
+  border: 1px solid rgba(255,255,255,.35);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 7px 18px rgba(11,87,208,.34);
+  transition: transform .15s ease;
+}
+#sendBtn:active { transform: scale(.92); }
+#emojiPanel {
+  border-radius: 26px; border: 1px solid var(--lg-border);
+  background: var(--lg-glass-strong);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: var(--lg-shadow); margin-bottom: 10px;
+}
+#emojiPanel button { border-radius: 12px; }
+#recordBar {
+  border-radius: 26px; border: 1px solid rgba(255,255,255,.6);
+  background: linear-gradient(135deg, rgba(252,232,230,.9), rgba(249,201,197,.68));
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: var(--lg-shadow); margin-bottom: 10px; padding: 12px 14px;
+}
+
+/* --- Feuilles et fenêtres : verre dépoli --- */
+#contactOverlay, #storyAudienceOverlay, #avatarCropOverlay,
+#callNoticeOverlay, #storyViewersOverlay {
+  background: rgba(18,28,52,.42);
+  -webkit-backdrop-filter: blur(10px) saturate(150%);
+  backdrop-filter: blur(10px) saturate(150%);
+}
+#contactCard, #storyAudienceCard, #avatarCropCard,
+#callNoticeCard, #storyViewersCard {
+  border-radius: 32px; border: 1px solid var(--lg-border);
+  background: var(--lg-glass-strong);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.9), 0 24px 60px rgba(10,24,60,.30);
+  animation: lg-pop .22s ease;
+}
+@keyframes lg-pop {
+  from { opacity: 0; transform: translateY(10px) scale(.97); }
+  to { opacity: 1; transform: none; }
+}
+#contactClose {
+  background: rgba(255,255,255,.55); border: 1px solid rgba(255,255,255,.65);
+}
+.story-audience-btn {
+  border-radius: 20px; border: 1px solid rgba(120,140,180,.30);
+  background: rgba(255,255,255,.5);
+}
+#toast {
+  left: 50%; right: auto; transform: translateX(-50%);
+  width: min(560px, calc(100vw - 32px)); text-align: center;
+  border-radius: 999px; border: 1px solid rgba(255,255,255,.28);
+  background: linear-gradient(135deg, rgba(32,33,36,.88), rgba(32,33,36,.72));
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.3), 0 14px 36px rgba(0,0,0,.32);
+  padding: 13px 20px;
+}
+#busy {
+  background: rgba(233,239,249,.45);
+  -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+}
+#photoOverlay { background: rgba(4,8,18,.92); }
+#photoOverlayClose, #storyClose {
+  border-radius: 50%; background: rgba(255,255,255,.16);
+  border: 1px solid rgba(255,255,255,.35);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+}
+#photoOverlayDownload {
+  background: var(--lg-blue); border: 1px solid rgba(255,255,255,.35);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 8px 22px rgba(11,87,208,.35);
+}
+#storyDelete {
+  background: linear-gradient(135deg, rgba(217,48,37,.92), rgba(179,38,30,.85));
+  border: 1px solid rgba(255,255,255,.35);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+}
+
+/* --- Écran d'appel : fond mesh, carte de verre, contrôles --- */
+#callOverlay {
+  background:
+    radial-gradient(520px 420px at 12% 0%, rgba(66,133,244,.55), transparent 65%),
+    radial-gradient(480px 420px at 100% 22%, rgba(233,30,99,.32), transparent 65%),
+    radial-gradient(560px 480px at 50% 112%, rgba(52,199,123,.30), transparent 65%),
+    linear-gradient(180deg, #0a1c3d 0%, #07142c 100%);
+  padding: calc(16px + env(safe-area-inset-top)) 16px
+    calc(16px + env(safe-area-inset-bottom));
+}
+#callCard {
+  max-width: 420px; border-radius: 36px; padding: 34px 24px 26px;
+  border: 1px solid rgba(255,255,255,.32);
+  background: linear-gradient(150deg, rgba(255,255,255,.20), rgba(255,255,255,.07));
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  backdrop-filter: blur(28px) saturate(180%);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.45),
+    inset 0 -1px 0 rgba(255,255,255,.12), 0 28px 70px rgba(0,0,0,.45);
+  animation: lg-pop .25s ease;
+}
+.avatar-call {
+  width: 112px; height: 112px;
+  border: 2px solid rgba(255,255,255,.55);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.6),
+    0 16px 40px rgba(0,0,0,.40), 0 0 0 10px rgba(255,255,255,.08);
+}
+#callName { font-size: 28px; letter-spacing: -.02em; margin-top: 20px; }
+#callPeerId { color: rgba(255,255,255,.72); }
+#callStatus {
+  display: inline-block; margin-top: 16px; padding: 7px 16px;
+  border-radius: 999px; font-size: 15px; font-weight: 600;
+  border: 1px solid rgba(255,255,255,.30);
+  background: rgba(255,255,255,.14);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+}
+#callDuration { margin-top: 10px; font-size: 17px; font-weight: 600; }
+#callActions {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-top: 28px;
+}
+.call-action {
+  min-width: 0; min-height: 56px; padding: 13px 10px;
+  border-radius: 999px; font-size: 15.5px; line-height: 1.2;
+  border: 1px solid rgba(255,255,255,.35);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.45), 0 10px 26px rgba(0,0,0,.30);
+  -webkit-backdrop-filter: var(--lg-blur); backdrop-filter: var(--lg-blur);
+  transition: transform .15s ease, filter .15s ease;
+}
+.call-action:active { transform: scale(.96); filter: brightness(1.08); }
+.call-accept {
+  background: linear-gradient(135deg, rgba(52,199,123,.95), rgba(30,142,62,.90));
+}
+.call-decline, .call-hangup {
+  background: linear-gradient(135deg, rgba(240,80,70,.95), rgba(201,32,24,.90));
+}
+.call-mute { background: rgba(255,255,255,.16); color: #fff; }
+.call-mute.muted {
+  background: linear-gradient(135deg, rgba(249,171,0,.95), rgba(240,145,0,.9));
+  color: #202124;
+}
+/* Appel vidéo : image plein écran, contrôles en feuille de verre
+   en bas, retour caméra en vignette verre en haut à droite. */
+#callOverlay.video-call { align-items: flex-end; padding: 12px; }
+#callOverlay.video-call::after {
+  content: ""; position: fixed; inset: 0; z-index: 1; pointer-events: none;
+  background: linear-gradient(180deg, rgba(0,0,0,.28), transparent 26%,
+    transparent 55%, rgba(0,0,0,.45));
+}
+#callRemoteVideo { z-index: 0; }
+#callOverlay.video-call #callCard {
+  z-index: 2; width: 100%; max-width: 560px;
+  padding: 18px 18px calc(16px + env(safe-area-inset-bottom));
+  border-radius: 32px; text-shadow: none;
+}
+#callOverlay.video-call #callName { font-size: 21px; margin-top: 0; }
+#callOverlay.video-call #callStatus { margin-top: 9px; }
+#callOverlay.video-call #callActions { margin-top: 16px; }
+#callLocalVideo {
+  z-index: 3; top: calc(14px + env(safe-area-inset-top)); bottom: auto;
+  right: 14px; width: clamp(88px, 24vw, 128px); height: auto;
+  aspect-ratio: 3 / 4; border-radius: 22px;
+  border: 1px solid rgba(255,255,255,.55);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,.5), 0 16px 40px rgba(0,0,0,.45);
+}
+
+/* --- PC / grand écran : colonne plus large, survols --- */
+@media (min-width: 900px) {
+  main { max-width: 780px; }
+  #topbar { width: min(780px, calc(100% - 24px)); margin-inline: auto; }
+  .bubble { max-width: 68%; }
+  #convList li { padding: 13px 16px; }
+  #callCard { max-width: 440px; }
+}
+@media (hover: hover) {
+  #convList li:hover { background: var(--lg-glass-strong); transform: translateY(-1px); }
+  .icon-btn:hover, .composer-btn:hover { background: rgba(211,227,253,.75); }
+  .tab:hover { color: #0b57d0; }
+  .tab.active:hover { color: #fff; }
+  button.primary:hover, .friend-btn:hover, .call-action:hover { filter: brightness(1.06); }
+  .fab:hover { transform: translateY(-2px); }
+}
+/* --- Petit écran : garder titre + 3 actions lisibles --- */
+@media (max-width: 380px) {
+  #topbar { margin-inline: 8px; padding: 7px 8px; gap: 5px; }
+  #title { font-size: 18px; }
+  .icon-btn { width: 35px; height: 35px; }
+  main { padding-inline: 10px; }
+  .bubble { max-width: 86%; }
+  .composer-btn { width: 35px; }
+  .call-action { font-size: 14.5px; }
+}
+
+/* --- Mode sombre : verre fumé sur fond mesh sombre --- */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --lg-glass: linear-gradient(135deg, rgba(52,56,66,.62), rgba(30,32,40,.40));
+    --lg-glass-strong: linear-gradient(135deg, rgba(58,62,74,.78), rgba(34,36,46,.55));
+    --lg-border: rgba(255,255,255,.20);
+    --lg-shadow: inset 0 1px 0 rgba(255,255,255,.22),
+      inset 0 -1px 0 rgba(255,255,255,.06), 0 10px 32px rgba(0,0,0,.42);
+  }
+  body { background: #0d1017; }
+  body::before {
+    background:
+      radial-gradient(560px 420px at 8% -6%, rgba(66,133,244,.30), transparent 65%),
+      radial-gradient(520px 420px at 102% 12%, rgba(233,30,99,.16), transparent 65%),
+      radial-gradient(620px 520px at 50% 108%, rgba(52,199,123,.14), transparent 65%),
+      linear-gradient(180deg, #12151f 0%, #0c0f16 100%);
+  }
+  #backBtn, #notifBellBtn, #settingsBtn {
+    background: rgba(255,255,255,.10); border-color: rgba(255,255,255,.18);
+  }
+  .round-action {
+    background: linear-gradient(135deg, rgba(66,110,190,.55), rgba(40,70,140,.40));
+    border-color: rgba(255,255,255,.22);
+  }
+  .round-action svg { fill: #a8c7fa; }
+  .tab { color: #c4c7c5; }
+  .tab.active { color: #fff; }
+  input[type="text"], input[type="password"], #composerText {
+    background: rgba(255,255,255,.08); border-color: rgba(255,255,255,.20);
+    color: #e3e3e3; box-shadow: inset 0 1px 3px rgba(0,0,0,.35);
+  }
+  input[type="text"]:focus, input[type="password"]:focus, #composerText:focus {
+    background: rgba(255,255,255,.13);
+    box-shadow: 0 0 0 4px rgba(138,180,248,.22);
+  }
+  .bubble.theirs, .msg-request-bubble { color: #e3e3e3; }
+  .conv-delete, #contactClose {
+    background: rgba(255,255,255,.10); border-color: rgba(255,255,255,.18);
+    color: #e3e3e3;
+  }
+  .badge-wifi { background: rgba(66,110,190,.40); border-color: rgba(255,255,255,.20); color: #a8c7fa; }
+  .story-audience-btn { background: rgba(255,255,255,.07); border-color: rgba(255,255,255,.18); }
+  #recordBar {
+    background: linear-gradient(135deg, rgba(120,32,28,.72), rgba(80,20,18,.55));
+    border-color: rgba(255,255,255,.20);
+  }
+  #busy { background: rgba(10,12,18,.5); }
+  .empty { background: rgba(255,255,255,.05); border-color: rgba(255,255,255,.22); }
+  .fab {
+    background: linear-gradient(135deg, rgba(80,140,220,.72), rgba(50,100,190,.55));
+    border-color: rgba(255,255,255,.28); color: #eaf2ff;
+  }
+}
+
+/* --- Accessibilité : transparence / mouvement réduits --- */
+@media (prefers-reduced-transparency: reduce) {
+  #topbar, .card, #convList li, .tabs, #composer, .bubble.theirs,
+  #emojiPanel, #installHint, #contactCard, #storyAudienceCard,
+  #avatarCropCard, #callNoticeCard, #storyViewersCard, #callCard {
+    background: #f4f7fc;
+    -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
+  #callCard { background: #12264a; }
+  body::before { background: #eef2f9; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+  }
+}
+
 </style>
 </head>
 <body>
