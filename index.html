@@ -17,11 +17,14 @@
 <body>
 <header id="topbar">
   <button id="backBtn" class="icon-btn hidden" aria-label="Retour">&#8592;</button>
-  <div id="chatAvatar" class="avatar avatar-small hidden" aria-hidden="true"></div>
-  <div id="titleWrap">
-    <div id="title">Pixel Messages</div>
-    <div id="subtitle"></div>
-  </div>
+  <button id="chatIdentity" class="chat-identity" type="button"
+    aria-label="Ouvrir la fiche contact" disabled>
+    <span id="chatAvatar" class="avatar avatar-small hidden" aria-hidden="true"></span>
+    <span id="titleWrap">
+      <span id="title">Pixel Messages</span>
+      <span id="subtitle"></span>
+    </span>
+  </button>
   <button id="notifBellBtn" class="icon-btn" type="button"
     aria-label="Notifications" title="Notifications">&#128276;</button>
   <button id="settingsBtn" class="icon-btn hidden" type="button"
@@ -347,7 +350,7 @@
       <p class="hint">Ensuite : notification locale dès qu'un message
       Wi-Fi arrive pendant que l'appli est ouverte ou récemment passée
       en arrière-plan (tant qu'iOS la laisse tourner), recherche de
-      nouveaux messages toutes les 1,5 secondes, et badge compteur sur
+      nouveaux messages toutes les 3 secondes en discussion, 8 secondes sur la liste, et badge compteur sur
       l'icône si iOS le permet. Selon tes réglages iOS, la bannière
       peut ne pas s'afficher quand l'appli est déjà au premier plan :
       la notification va alors dans le centre de notifications.</p>
@@ -393,7 +396,7 @@
         récente ; avec une ancienne version, tu verras
         seulement Envoyé / Reçu.</li>
         <li>Notifications locales quand l'appli est ouverte ou
-        récemment en arrière-plan, recherche toutes les 1,5 secondes,
+        récemment en arrière-plan, recherche toutes les 3 secondes en discussion et 8 secondes sur la liste,
         badge compteur si iOS le permet. Mais pas de notification
         instantanée appli fermée : iOS exige PWA installée sur
         l'écran d'accueil (iOS 16.4+) + Web Push avec serveur VAPID,
@@ -421,6 +424,7 @@
         avec ton pseudo ou ton numéro et ton code secret.</li>
       </ul>
       <p id="myPseudoInfo" class="hint"></p>
+      <p id="quotaDiagnostic" class="hint"></p>
     </div>
   </section>
 </main>

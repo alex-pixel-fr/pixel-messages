@@ -21,7 +21,15 @@ body {
   font-size: 13px; color: #5f6368; white-space: nowrap;
   overflow: hidden; text-overflow: ellipsis;
 }
-#titleWrap { flex: 1; min-width: 0; }
+#titleWrap { flex: 1; min-width: 0; display: block; text-align: left; }
+#title, #subtitle { display: block; }
+.chat-identity {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px;
+  border: none; background: transparent; color: inherit;
+  padding: 4px 2px; margin: 0; cursor: pointer; text-align: left;
+  font: inherit;
+}
+.chat-identity:disabled { cursor: default; opacity: 1; }
 .icon-btn {
   width: 40px; height: 40px; border-radius: 50%; border: none;
   background: transparent; font-size: 20px; color: #0b57d0; cursor: pointer;

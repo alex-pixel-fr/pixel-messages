@@ -101,7 +101,7 @@
   var MAX_REDIRECTS = 3; // sauts movedTo suivis au maximum
   var DISPLAY_NAME_MAX = 40;
   var AVATAR_MAX_B64 = 20000;
-  var PROFILE_REFRESH_MS = 60000; // throttle GET dir/<contact>
+  var PROFILE_REFRESH_MS = 300000; // throttle GET dir/<contact>
 
   function WifiError(message) {
     var e = new Error(message);
@@ -597,7 +597,88 @@
       }
     }
 
-    async function request(method, key, body) {
+    // ---------- Priorité / quota (3.10) ----------
+    var priorityActive = 0;
+    var cooldownUntil = 0;
+    var last429At = 0;
+    var consecutive429 = 0;
+    var requestTimes = [];
+    var jsonCache = {};
+    function cooldownRemainingMs() {
+      return Math.max(0, cooldownUntil - Date.now());
+    }
+    function nonEssentialPaused() {
+      return priorityActive > 0 || cooldownRemainingMs() > 0;
+    }
+    function rateError(retryMs) {
+      var e = WifiError('Serveur momentanément limité. Ton envoi '
+        + 'reste en file et repartira tout seul dans environ '
+        + Math.max(1, Math.ceil(retryMs / 1000)) + ' s.');
+      e.rateLimited = true;
+      e.retryAfterMs = Math.max(1000, retryMs);
+      return e;
+    }
+    function note429(resp) {
+      var retryMs = 60000;
+      try {
+        var h = resp.headers && resp.headers.get
+          ? resp.headers.get('Retry-After') : null;
+        if (h) retryMs = Math.max(retryMs, parseInt(h, 10) * 1000 || 0);
+      } catch (e) {}
+      consecutive429++;
+      retryMs = Math.max(retryMs, Math.min(300000,
+        60000 * Math.pow(2, Math.min(2, consecutive429 - 1))));
+      last429At = Date.now();
+      cooldownUntil = last429At + retryMs;
+      return retryMs;
+    }
+    function cloneJson(v) {
+      return v == null ? null : JSON.parse(JSON.stringify(v));
+    }
+    function cacheJson(key, value) {
+      if (value == null) delete jsonCache[key];
+      else jsonCache[key] = { at: Date.now(), value: cloneJson(value) };
+    }
+    async function getJsonCached(key, ttlMs, priority) {
+      var hit = jsonCache[key];
+      if (hit && Date.now() - hit.at <= ttlMs) {
+        return cloneJson(hit.value);
+      }
+      try {
+        var fresh = await getJson(key, priority);
+        cacheJson(key, fresh);
+        return cloneJson(fresh);
+      } catch (e) {
+        if (e.rateLimited && hit) return cloneJson(hit.value);
+        throw e;
+      }
+    }
+    function quotaDiagnostic() {
+      var now = Date.now();
+      requestTimes = requestTimes.filter(function (t) {
+        return now - t <= 60000;
+      });
+      return {
+        requestsLastMinute: requestTimes.length,
+        last429At: last429At || null,
+        cooldownMs: cooldownRemainingMs(),
+        priorityActive: priorityActive > 0,
+        pendingMessages: pendingMessages().length
+          + pendingMediaMessages().length,
+        pendingAvatar: hasPendingAvatar()
+      };
+    }
+    async function withPriority(fn) {
+      priorityActive++;
+      try { return await fn(); }
+      finally { priorityActive--; }
+    }
+
+    async function request(method, key, body, priority) {
+      if (!priority && nonEssentialPaused()) {
+        throw rateError(Math.max(1000, cooldownRemainingMs()));
+      }
+      requestTimes.push(Date.now());
       var opts = { method: method, headers: { 'Accept': 'application/json' } };
       if (body != null) {
         opts.headers['Content-Type'] = 'application/json; charset=utf-8';
@@ -614,21 +695,21 @@
       if (resp.status === 403 || resp.status === 413) {
         throw WifiError('Le serveur de messagerie refuse l\'écriture (espace plein ou entrée trop grosse). Réessaie plus tard.');
       }
-      if (resp.status === 429) {
-        throw WifiError('Trop de demandes pour le moment, attends une minute puis réessaie.');
-      }
+      if (resp.status === 429) throw rateError(note429(resp));
       if (resp.status < 200 || resp.status >= 300) {
         throw WifiError('Le service a répondu une erreur ' + resp.status + '. Réessaie dans un moment.');
       }
+      consecutive429 = 0;
+      cooldownUntil = 0;
       return text;
     }
-    async function getJson(key) {
-      var body = await request('GET', key, null);
+    async function getJson(key, priority) {
+      var body = await request('GET', key, null, priority);
       if (body == null || body.trim().length === 0) return null;
       return JSON.parse(body);
     }
-    async function putJson(key, value) {
-      await request('POST', key, JSON.stringify(value));
+    async function putJson(key, value, priority) {
+      await request('POST', key, JSON.stringify(value), priority);
     }
 
     function myPseudo() {
@@ -731,10 +812,11 @@ function identity() { return loadJson('pm_identity', null); }
     // On verifie donc AVANT envoi/reception/amis : identite
     // perimee = erreur claire, rien n'est envoye, rien n'est
     // acquitte ni purge, le message reste en attente.
-    async function assertOwnIdentityCurrent() {
+    async function assertOwnIdentityCurrent(priority) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
-      var entry = await getJson('dir/' + me);
+      var entry = priority ? await getJson('dir/' + me, true) : await getJsonCached('dir/' + me, 120000, false);
+      if (priority) cacheJson('dir/' + me, entry);
       if (entry == null) return null;
       var movedTo = typeof entry.movedTo === 'string'
         ? normalizePseudo(entry.movedTo) : '';
@@ -757,12 +839,12 @@ function identity() { return loadJson('pm_identity', null); }
           mine.feat = FEAT;
           mine.seen = Date.now();
           putDevices(entry, devices);
-          await putJson('dir/' + me, entry);
+          await putJson('dir/' + me, entry, priority);
         }
       } else if (identity() && entry.pub === identity().pub) {
         devices = addOrReplaceDevice(devices, myDevice(identity().pub));
         putDevices(entry, devices);
-        await putJson('dir/' + me, entry);
+        await putJson('dir/' + me, entry, priority);
       } else {
         var e2 = WifiError('Cet appareil n\'est pas encore connecté à @'
           + me + '. Déconnecte-toi puis reconnecte-toi ici avec ton '
@@ -923,7 +1005,7 @@ function queueNewFriendPrompt(pseudo) {
     // d'abord, puis GET dir en suivant movedTo (3 sauts max).
     // Retourne {pseudo, entry} (entry = entrée finale, ou null si
     // le pseudo final n'existe pas) et persiste les alias appris.
-    async function resolveDestination(pseudo) {
+    async function resolveDestination(pseudo, priority, forceFresh) {
       pseudo = normalizeIdentifier(pseudo);
       // Un numéro n'est jamais résolu par l'alias local : il peut
       // être délié, seul dir/<numero>.aliasTo fait foi.
@@ -931,7 +1013,8 @@ function queueNewFriendPrompt(pseudo) {
       var chain = [pseudo];
       if (current !== pseudo) chain.push(current);
       for (var hop = 0; hop <= MAX_REDIRECTS; hop++) {
-        var entry = await getJson('dir/' + current);
+        var entry = await getJson('dir/' + current, priority);
+        cacheJson('dir/' + current, entry);
         if (entry == null || entry.removed) {
           return { pseudo: current, entry: null };
         }
@@ -1371,8 +1454,8 @@ function logout() {
           + 'ou +33 6 12 34 56 78.');
       }
       show = !!show;
-      var entry = await assertOwnIdentityCurrent();
-      if (entry == null) entry = await getJson('dir/' + me);
+      var entry = await assertOwnIdentityCurrent(true);
+      if (entry == null) entry = await getJson('dir/' + me, true);
       if (entry == null) {
         throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton code secret.');
       }
@@ -1431,7 +1514,7 @@ function logout() {
       if (!phone) return;
       await putJson('dir/' + phone,
         { v: 1, removed: true, feat: FEAT });
-      var entry = await assertOwnIdentityCurrent();
+      var entry = await assertOwnIdentityCurrent(true);
       if (entry != null) {
         delete entry.phone;
         delete entry.phoneHash;
@@ -1443,8 +1526,8 @@ function logout() {
       clearKey('pm_phone_show');
     }
 
-    async function lookupPublicKey(pseudo, forcePin) {
-      var resolved = await resolveDestination(pseudo);
+    async function lookupPublicKey(pseudo, forcePin, priority) {
+      var resolved = await resolveDestination(pseudo, priority, forcePin);
       if (resolved.entry == null) return null;
       return acceptResolvedKey(pseudo, resolved, forcePin);
     }
@@ -1462,7 +1545,7 @@ function logout() {
         cached.pseudo = resolveLocalAlias(pseudo);
         return cached;
       }
-      var resolved = await resolveDestination(pseudo);
+      var resolved = await resolveDestination(pseudo, false, force);
       if (resolved.entry == null) {
         cached.pseudo = resolved.pseudo;
         return cached;
@@ -1521,10 +1604,11 @@ if (!(parseInt(entry.feat, 10) >= FEAT)
 
     // Modifie mon entrée d'annuaire : GET, vérifie que pub est ma
     // clé locale, applique mutate(entry), feat:3, PUT, cache local.
-    async function updateMyDirectory(mutate) {
+    async function updateMyDirectory(mutate, priority) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
-      var entry = await getJson('dir/' + me);
+      var entry = await getJson('dir/' + me, priority);
+      cacheJson('dir/' + me, entry);
       if (entry == null) {
         throw WifiError('Ton pseudo @' + me + ' est introuvable sur le serveur. Reconnecte-toi avec ton code secret.');
       }
@@ -1555,33 +1639,69 @@ var devices = devicesFromEntry(entry);
       putDevices(entry, devices);
       cacheDevices(me, devices);
       profileWriteGen++;
-      await putJson('dir/' + me, entry);
+      await putJson('dir/' + me, entry, priority);
       var profile = profileFromEntry(entry);
       saveMyProfile(profile.name, profile.avatar);
       return myProfile();
     }
     async function setDisplayName(name) {
       var clean = cleanDisplayName(name);
-      var profile = await updateMyDirectory(function (entry) {
-        if (clean) entry.name = clean; else delete entry.name;
+      var profile = await withPriority(function () {
+        return updateMyDirectory(function (entry) {
+          if (clean) entry.name = clean; else delete entry.name;
+        }, true);
       });
       publishSearchIndex(true);
       return profile;
     }
     // avatarB64 : JPEG base64 sans préfixe data:, 20000 car. max.
+    // File persistante : un 429 ne fait jamais perdre la photo.
+    function queueAvatar(avatarB64) {
+      saveJson('pm_pending_avatar', {
+        avatar: avatarB64 || '', retryAt: 0, attempts: 0
+      });
+      var profile = myProfile();
+      saveMyProfile(profile.name, avatarB64 || '');
+    }
+    function hasPendingAvatar() {
+      return !!loadJson('pm_pending_avatar', null);
+    }
+    async function processPendingAvatar() {
+      var pending = loadJson('pm_pending_avatar', null);
+      if (!pending || !myPseudo()) return true;
+      if (Date.now() < (pending.retryAt || 0)) return false;
+      try {
+        await withPriority(function () {
+          return updateMyDirectory(function (entry) {
+            if (pending.avatar) entry.avatar = pending.avatar;
+            else delete entry.avatar;
+          }, true);
+        });
+        clearKey('pm_pending_avatar');
+        return true;
+      } catch (e) {
+        pending.attempts = (pending.attempts || 0) + 1;
+        pending.retryAt = Date.now() + (e.rateLimited
+          ? Math.max(60000, e.retryAfterMs || 60000)
+          : Math.min(300000, 30000 * Math.pow(2,
+              Math.min(3, pending.attempts))));
+        saveJson('pm_pending_avatar', pending);
+        throw e;
+      }
+    }
     async function setAvatar(avatarB64) {
       var clean = cleanAvatar(avatarB64);
       if (!clean) {
         throw WifiError('Photo de profil trop lourde ou illisible (vignette JPEG de 20 000 caractères base64 maximum).');
       }
-      return updateMyDirectory(function (entry) {
-        entry.avatar = clean;
-      });
+      queueAvatar(clean);
+      await processPendingAvatar();
+      return myProfile();
     }
     async function removeAvatar() {
-      return updateMyDirectory(function (entry) {
-        delete entry.avatar;
-      });
+      queueAvatar('');
+      await processPendingAvatar();
+      return myProfile();
     }
 
     async function refreshDirectoryIfNeeded() {
@@ -1725,9 +1845,9 @@ var devices = devicesFromEntry(entry);
     // Retourne true si un statut a changé (à réafficher).
     async function checkAcks(pseudo) {
       var resolved = await resolveDestination(pseudo);
-      var ack = await getJson('ack/' + resolved.pseudo);
+      var ack = await getJson('ack/' + resolved.pseudo, false);
       if (ack == null && resolved.pseudo !== pseudo) {
-        ack = await getJson('ack/' + pseudo);
+        ack = await getJson('ack/' + pseudo, false);
       }
       if (!ack || !ack.ids) return false;
       return markDelivered(pseudo, ack.ids);
@@ -1769,9 +1889,9 @@ var devices = devicesFromEntry(entry);
     // ---------- Envoi / réception ----------
     // Destination réelle + clé d'un contact (suit movedTo,
     // épinglage vérifié). Erreur claire si le pseudo n'existe pas.
-    async function resolveRecipient(to) {
+    async function resolveRecipient(to, priority) {
       to = normalizeIdentifier(to);
-      var resolved = await resolveDestination(to);
+      var resolved = await resolveDestination(to, priority);
       if (resolved.entry == null) {
         // Numéro délié/introuvable : jamais de repli cache, la
         // boîte inbox/<numero> n'est lue par personne.
@@ -1815,13 +1935,15 @@ var devices = devicesFromEntry(entry);
     // copies acquittées (id@dev, ou id seul pour les anciennes
     // enveloppes sans dev), plafond 12 messages distincts
     // non-sync et MAX_BOX_BYTES. onAck(ids) optionnel.
-    async function putEnvelopes(boxPseudo, envelopes, fullMessage, onAck) {
+    async function putEnvelopes(boxPseudo, envelopes, fullMessage, onAck, priority, verify) {
       for (var attempt = 0; attempt < 3; attempt++) {
-        var box = await getJson('inbox/' + boxPseudo);
+        var box = await getJson('inbox/' + boxPseudo, priority);
         var msgs = (box && box.msgs) || [];
         var acked = {};
         try {
-          var ack = await getJson('ack/' + boxPseudo);
+          var ack = (verify === false || (msgs.length < 10
+              && JSON.stringify(box || {}).length < 30000))
+            ? null : await getJson('ack/' + boxPseudo, priority);
           if (ack && ack.ids) {
             ack.ids.forEach(function (x) { acked[x] = true; });
             if (onAck) onAck(ack.ids);
@@ -1837,6 +1959,7 @@ var devices = devicesFromEntry(entry);
           presentKeys[key] = true;
           if (m.ctl !== 'sync') distinctIds[m.id] = true;
         });
+        var added = 0;
         for (var i = 0; i < envelopes.length; i++) {
           var e = envelopes[i];
           var ekey = e.id + '@' + (e.dev || '');
@@ -1846,15 +1969,18 @@ var devices = devicesFromEntry(entry);
             throw WifiError(fullMessage);
           }
           kept.push(e);
+          added++;
           presentKeys[ekey] = true;
           if (e.ctl !== 'sync') distinctIds[e.id] = true;
         }
+        if (!added) return;
         var newBox = { v: 1, msgs: kept };
         if (JSON.stringify(newBox).length > MAX_BOX_BYTES) {
           throw WifiError(fullMessage);
         }
-        await putJson('inbox/' + boxPseudo, newBox);
-        var verifyBox = await getJson('inbox/' + boxPseudo);
+        await putJson('inbox/' + boxPseudo, newBox, priority);
+        if (verify === false) return;
+        var verifyBox = await getJson('inbox/' + boxPseudo, priority);
         var verifyKeys = {};
         ((verifyBox && verifyBox.msgs) || []).forEach(function (m) {
           if (m && m.id) verifyKeys[m.id + '@' + (m.dev || '')] = true;
@@ -1872,7 +1998,7 @@ var devices = devicesFromEntry(entry);
     async function sendFriendSync(type, peer, name) {
       try {
         var me = myPseudo();
-        var ownEntry = await assertOwnIdentityCurrent();
+        var ownEntry = await assertOwnIdentityCurrent(true);
         if (!me || ownEntry == null) return;
         var date = Date.now();
         var plain = '\u0001FRIENDSYNC1|' + JSON.stringify({
@@ -1890,7 +2016,7 @@ var devices = devicesFromEntry(entry);
             deviceId(), 'sync', sealed));
         }
         if (copies.length) {
-          await putEnvelopes(me, copies, 'Boîte de synchronisation pleine.');
+          await putEnvelopes(me, copies, 'Boîte de synchronisation pleine.', null, false, false);
         }
       } catch (e) { /* bonus multi-appareils, jamais bloquant */ }
     }
@@ -1940,10 +2066,22 @@ var devices = devicesFromEntry(entry);
     // feat>=2 ; copie de synchro vers mes autres appareils
     // (ctl:sync, \u0001SYNC1|{peer,msgId,date,text}).
     async function sendMessage(to, id, text, date, control) {
+      if (control) {
+        if (nonEssentialPaused()) {
+          throw rateError(Math.max(1000, cooldownRemainingMs()));
+        }
+        return sendMessageInternal(to, id, text, date, true);
+      }
+      return withPriority(function () {
+        return sendMessageInternal(to, id, text, date, false);
+      });
+    }
+    async function sendMessageInternal(to, id, text, date, control) {
+      var priority = !control;
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
-      var ownEntry = await assertOwnIdentityCurrent();
-      var recipient = await resolveRecipient(to);
+      var ownEntry = await assertOwnIdentityCurrent(priority);
+      var recipient = await resolveRecipient(to, priority);
       var dest = recipient.dest;
       if (dest === me && !control) return;
       if (!control && isBlocked(dest)) {
@@ -1969,7 +2107,8 @@ var devices = devicesFromEntry(entry);
       }
       await putEnvelopes(dest, envelopes,
         'La boîte de ' + displayId(to) + ' est pleine de messages non lus. Demande-lui d\'ouvrir Pixel Messages, puis réessaie.',
-        function (ackIds) { markDelivered(to, ackIds); });
+        function (ackIds) { markDelivered(to, ackIds); },
+        priority, true);
       if (!control && ownEntry != null) {
         try {
           var plain = '\u0001SYNC1|' + JSON.stringify({
@@ -1988,7 +2127,7 @@ var devices = devicesFromEntry(entry);
           }
           if (copies.length) {
             await putEnvelopes(me, copies,
-              'Boîte de synchronisation pleine.');
+              'Boîte de synchronisation pleine.', null, true, false);
           }
         } catch (e) {
           // Synchro bonus : le message au destinataire est parti.
@@ -2028,6 +2167,13 @@ var devices = devicesFromEntry(entry);
     // même date pour les morceaux et le manifeste, comme Android.
     // onProgress(faits, total) optionnel, appelé après chaque morceau.
     async function sendMedia(to, id, kind, data, dur, date, onProgress) {
+      return withPriority(function () {
+        return sendMediaInternal(to, id, kind, data, dur, date,
+          onProgress);
+      });
+    }
+    async function sendMediaInternal(to, id, kind, data, dur, date,
+        onProgress) {
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
       if (kind !== 'photo' && kind !== 'voice') {
@@ -2036,8 +2182,8 @@ var devices = devicesFromEntry(entry);
       if (!data || data.length < 1 || data.length > MEDIA_MAX_BYTES) {
         throw WifiError('Fichier trop gros pour la messagerie Wi-Fi (240 Ko max après compression).');
       }
-      var ownEntry = await assertOwnIdentityCurrent();
-      var recipient = await resolveRecipient(to);
+      var ownEntry = await assertOwnIdentityCurrent(true);
+      var recipient = await resolveRecipient(to, true);
       var dest = recipient.dest;
       if (isBlocked(dest)) {
         throw WifiError('Tu as bloqué ' + displayId(dest)
@@ -2076,7 +2222,7 @@ var devices = devicesFromEntry(entry);
             ? 'media/' + box + '/' + id + '/' + i
             : 'media/' + box + '/' + id + '/' + d.id + '/' + i;
           await putJson(path, envelope(chunkId, me, box, date, d.id,
-            deviceId(), null, sealed));
+            deviceId(), null, sealed), true);
           done++;
           if (onProgress) onProgress(done, total);
         }
@@ -2189,6 +2335,15 @@ var devices = devicesFromEntry(entry);
         var boxPseudo = boxes[b];
         var box = await getJson('inbox/' + boxPseudo);
         if (box == null || !box.msgs) continue;
+        if (myDev !== 'legacy' && box.msgs.some(function (m) {
+          return m && m.dev === 'legacy';
+        })) {
+          delete jsonCache['dir/' + me];
+          ownEntry = await assertOwnIdentityCurrent(true);
+          myDev = deviceId();
+          primaryPub = storage.get('pm_primary_pub')
+            || (ownEntry && ownEntry.pub) || '';
+        }
         var seenChanged = false;
         for (var i = 0; i < box.msgs.length; i++) {
           var m = box.msgs[i];
@@ -3093,7 +3248,7 @@ function acceptLocal(pseudo) {
 async function sendMsgSync(type, peer) {
   try {
     var me = myPseudo();
-    var ownEntry = await assertOwnIdentityCurrent();
+    var ownEntry = await assertOwnIdentityCurrent(true);
     if (!me || ownEntry == null) return;
     var date = Date.now();
     var plain = '\u0001MSGSYNC1|' + JSON.stringify({
@@ -3111,7 +3266,7 @@ async function sendMsgSync(type, peer) {
         deviceId(), 'sync', sealed));
     }
     if (copies.length) {
-      await putEnvelopes(me, copies, 'Boîte de synchronisation pleine.');
+      await putEnvelopes(me, copies, 'Boîte de synchronisation pleine.', null, false, false);
     }
   } catch (e) { /* bonus multi-appareils, jamais bloquant */ }
 }
@@ -3309,7 +3464,7 @@ async function publishStory(kindOrOpts, mime, data, dur, onProgress) {
     throw WifiError('Story trop lourde : 720 Ko maximum'
       + ' (24 morceaux chiffrés maximum).');
   }
-  var ownEntry = await assertOwnIdentityCurrent();
+  var ownEntry = await assertOwnIdentityCurrent(true);
   // Expirées nettoyées d'abord, plafond vérifié avant envoi.
   var active = await cleanupMyExpiredStories();
   if (active.length >= STORY_MAX_ACTIVE) {
@@ -3420,7 +3575,7 @@ async function publishStory(kindOrOpts, mime, data, dur, onProgress) {
 async function listStories() {
   var me = myPseudo();
   if (!me) return [];
-  await assertOwnIdentityCurrent();
+  await assertOwnIdentityCurrent(true);
   await cleanupMyExpiredStories();
   var authors = storyAudiencePseudos();
   var now = Date.now();
@@ -3506,7 +3661,7 @@ async function fetchStory(itemOrOwner, maybeId, onProgress) {
   // clé de session scellée).
   var authorDevices = [];
   if (owner === me) {
-    var ownEntry = await assertOwnIdentityCurrent();
+    var ownEntry = await assertOwnIdentityCurrent(true);
     authorDevices = ownEntry ? devicesFromEntry(ownEntry) : [];
     if (identity() && !authorDevices.some(function (d) {
       return d.pub === identity().pub;
@@ -3584,7 +3739,7 @@ async function deleteStory(itemOrId) {
   if (owner !== me) {
     throw WifiError('Tu ne peux supprimer que tes propres stories.');
   }
-  await assertOwnIdentityCurrent();
+  await assertOwnIdentityCurrent(true);
   var index = await getJson('stories/' + me);
   var items = (index && Array.isArray(index.items)) ? index.items : [];
   var now = Date.now();
@@ -3631,6 +3786,12 @@ async function deleteStory(itemOrId) {
       setDisplayName: setDisplayName,
       setAvatar: setAvatar,
       removeAvatar: removeAvatar,
+      queueAvatar: queueAvatar,
+      hasPendingAvatar: hasPendingAvatar,
+      processPendingAvatar: processPendingAvatar,
+      nonEssentialPaused: nonEssentialPaused,
+      cooldownRemainingMs: cooldownRemainingMs,
+      quotaDiagnostic: quotaDiagnostic,
       checkAcks: checkAcks,
       sendSeen: sendSeen,
       drainReceiptUpdates: drainReceiptUpdates,

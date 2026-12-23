@@ -18,7 +18,7 @@
   // ralentit à 15 s (iOS suspend de toute façon l'appli fermée :
   // sans serveur Web Push VAPID, pas de notification instantanée
   // appli fermée, voir la carte Notifications dans les Paramètres).
-  var POLL_MS = 1500;
+  var POLL_MS = 1000; // tick local, requetes throttled ci-dessous
   var receiveInFlight = false;
   var firstReceiveDone = false;
   var lastRetryPendingAt = 0;
@@ -26,7 +26,20 @@
   var hiddenSince = 0;
   var swRegistration = null;
   var lastBadgeTotal = -1;
-  var lastAckCheckAt = 0; // vérification ack/<contact> ~toutes les 4 s
+  var lastAckCheckAt = 0; // vérification ack ~toutes les 15 s
+  var lastReceiveAt = 0;
+  var priorityRetryNotBefore = 0;
+  var priorityRetryTimer = null;
+  function schedulePriorityRetry(delayMs) {
+    var delay = Math.max(1000, delayMs || 60000);
+    priorityRetryNotBefore = Math.max(priorityRetryNotBefore,
+      Date.now() + delay);
+    if (priorityRetryTimer) clearTimeout(priorityRetryTimer);
+    priorityRetryTimer = setTimeout(function () {
+      priorityRetryTimer = null;
+      retryPending();
+    }, delay + 500);
+  }
   var seenRetryAt = {}; // pseudo -> pas de nouvel essai SEEN1 avant
   var listProfileRefreshInFlight = false;
   var isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
@@ -184,6 +197,7 @@
     }
     $('chatAvatar').classList.toggle('hidden',
       !(view === 'chat' && openPseudo));
+    $('chatIdentity').disabled = !(view === 'chat' && openPseudo);
     if (view === 'chat' && openPseudo) {
       renderChatHeader();
     } else if (view === 'friends') {
@@ -270,8 +284,9 @@
 
   // Nom/photo/feat des contacts de la liste, en arrière-plan
   // (GET dir throttlé côté client) ; réaffiche si ça a changé.
-  function refreshListProfiles(convs) {
-    if (listProfileRefreshInFlight || !convs.length) return;
+  async function refreshListProfiles(convs) {
+    if (listProfileRefreshInFlight || !convs.length
+        || client.nonEssentialPaused()) return;
     listProfileRefreshInFlight = true;
     var before = {};
     convs.forEach(function (c) {
@@ -279,22 +294,25 @@
       before[c.pseudo] = p.name + '|' + p.avatar + '|' + p.feat
         + '|' + client.localAlias(c.pseudo);
     });
-    Promise.all(convs.map(function (c) {
-      return client.refreshContactProfile(c.pseudo, false)
-        .catch(function () { return null; });
-    })).then(function () {
+    try {
+      // Séquentiel : jamais une rafale de GET dir en parallèle.
+      for (var i = 0; i < convs.length; i++) {
+        if (client.nonEssentialPaused()) break;
+        try {
+          await client.refreshContactProfile(convs[i].pseudo, false);
+        } catch (e) {}
+      }
+    } finally {
       listProfileRefreshInFlight = false;
-      var changed = convs.some(function (c) {
-        var p = client.contactProfile(c.pseudo);
-        return before[c.pseudo] !== p.name + '|' + p.avatar + '|' + p.feat
-          + '|' + client.localAlias(c.pseudo);
-      });
-      if (changed && currentView === 'list') renderList();
-      if (changed && currentView === 'chat') renderChatHeader();
+    }
+    var changed = convs.some(function (c) {
+      var p = client.contactProfile(c.pseudo);
+      return before[c.pseudo] !== p.name + '|' + p.avatar + '|' + p.feat
+        + '|' + client.localAlias(c.pseudo);
     });
+    if (changed && currentView === 'list') renderList();
+    if (changed && currentView === 'chat') renderChatHeader();
   }
-
-
 
   // ---------- Stories 24 h ----------
   var storyGroups = [];
@@ -369,9 +387,10 @@
       });
   }
   async function refreshStories(force) {
-    if (!client.hasIdentity() || storiesLoading) return;
+    if (!client.hasIdentity() || storiesLoading
+        || client.nonEssentialPaused()) return;
     var now = Date.now();
-    if (!force && storiesLoaded && now - lastStoriesFetchAt < 30000) return;
+    if (!force && storiesLoaded && now - lastStoriesFetchAt < 300000) return;
     storiesLoading = true;
     lastStoriesFetchAt = now;
     renderStories();
@@ -796,7 +815,7 @@
   async function fetchFriendsThrottled() {
     if (!client.hasIdentity()) return;
     var now = Date.now();
-    if (now - lastFriendsFetchAt < 15000) return;
+    if (client.nonEssentialPaused() || now - lastFriendsFetchAt < 60000) return;
     lastFriendsFetchAt = now;
     try {
       var changed = await client.fetchFriendRequests();
@@ -1407,7 +1426,8 @@
   // Un seul relevé à la fois : à 1,5 s, un média lent ne doit pas
   // faire se chevaucher deux réceptions (doublons / double notif).
   async function receive(showErrors) {
-    if (receiveInFlight) return false;
+    if (receiveInFlight || client.nonEssentialPaused()) return false;
+    lastReceiveAt = Date.now();
     receiveInFlight = true;
     try {
       return await receiveInner(showErrors);
@@ -1505,32 +1525,61 @@
     }
   }
 
+  var retryPendingInFlight = false;
   async function retryPending() {
+    if (retryPendingInFlight || !client.hasIdentity()) return;
+    if (Date.now() < priorityRetryNotBefore) return;
+    retryPendingInFlight = true;
     lastRetryPendingAt = Date.now();
-    var pending = client.pendingMessages();
-    for (var i = 0; i < pending.length; i++) {
-      try {
-        await client.sendMessage(pending[i].pseudo, pending[i].msg.id,
-          pending[i].msg.body, pending[i].msg.date);
-        client.markSent(pending[i].pseudo, pending[i].msg.id);
-      } catch (e) { warnIdentityStale(e); /* reste en attente */ }
+    try {
+      var pending = client.pendingMessages();
+      for (var i = 0; i < pending.length; i++) {
+        try {
+          await client.sendMessage(pending[i].pseudo, pending[i].msg.id,
+            pending[i].msg.body, pending[i].msg.date);
+          client.markSent(pending[i].pseudo, pending[i].msg.id);
+        } catch (e) {
+          warnIdentityStale(e);
+          if (e.rateLimited) {
+            schedulePriorityRetry(e.retryAfterMs);
+            return;
+          }
+        }
+      }
+      var pendingMedia = client.pendingMediaMessages();
+      for (var j = 0; j < pendingMedia.length; j++) {
+        var p = pendingMedia[j];
+        if (mediaProgress[p.msg.id]) continue;
+        try {
+          await client.sendMedia(p.pseudo, p.msg.id, p.msg.kind,
+            PM.dataUrlBytes(p.msg.media), p.msg.dur, p.msg.date,
+            progressFn(p.msg.id));
+          client.markSent(p.pseudo, p.msg.id);
+        } catch (e2) {
+          if (e2.rateLimited) {
+            delete mediaProgress[p.msg.id];
+            schedulePriorityRetry(e2.retryAfterMs);
+            return;
+          }
+        }
+        delete mediaProgress[p.msg.id];
+      }
+      if (!client.pendingMessages().length
+          && !client.pendingMediaMessages().length
+          && client.hasPendingAvatar()) {
+        try {
+          await client.processPendingAvatar();
+          renderMyProfile();
+          toast('Photo de profil enregistrée.');
+        } catch (e3) {
+          if (e3.rateLimited) schedulePriorityRetry(e3.retryAfterMs);
+        }
+      }
+      if ((pending.length || pendingMedia.length)
+          && currentView === 'chat') renderChat();
+    } finally {
+      retryPendingInFlight = false;
     }
-    // Médias en attente : renvoyer morceaux + manifeste (même id et
-    // même date, les morceaux déjà déposés sont simplement écrasés).
-    var pendingMedia = client.pendingMediaMessages();
-    for (var j = 0; j < pendingMedia.length; j++) {
-      var p = pendingMedia[j];
-      if (mediaProgress[p.msg.id]) continue; // envoi déjà en cours
-      try {
-        await client.sendMedia(p.pseudo, p.msg.id, p.msg.kind,
-          PM.dataUrlBytes(p.msg.media), p.msg.dur, p.msg.date,
-          progressFn(p.msg.id));
-        client.markSent(p.pseudo, p.msg.id);
-      } catch (e) { /* on réessaiera au prochain passage */ }
-      delete mediaProgress[p.msg.id];
-    }
-    if ((pending.length || pendingMedia.length)
-        && currentView === 'chat') renderChat();
   }
 
   function progressFn(id) {
@@ -1541,7 +1590,7 @@
   }
 
   function retryPendingThrottled() {
-    if (Date.now() - lastRetryPendingAt < 10000) return;
+    if (Date.now() - lastRetryPendingAt < 15000) return;
     retryPending();
   }
 
@@ -1553,7 +1602,8 @@
   // (ancienne version), on réessaiera plus tard au cas où il
   // met à jour son appli.
   async function maybeSendSeen() {
-    if (seenSendInFlight || !openPseudo || document.hidden
+    if (seenSendInFlight || client.nonEssentialPaused()
+        || !openPseudo || document.hidden
         || currentView !== 'chat' || !client.hasIdentity()) return;
     var pseudo = openPseudo;
     var msgs = client.loadThread(pseudo);
@@ -1593,7 +1643,7 @@
     if (!openPseudo || document.hidden || currentView !== 'chat'
         || !client.hasIdentity()) return;
     var now = Date.now();
-    if (!force && now - lastAckCheckAt < 4000) return;
+    if (client.nonEssentialPaused() || (!force && now - lastAckCheckAt < 15000)) return;
     var msgs = client.loadThread(openPseudo);
     var lastMine = null;
     msgs.forEach(function (m) { if (m.mine) lastMine = m; });
@@ -1613,18 +1663,17 @@
     pollTimer = setInterval(function () {
       if (!client.hasIdentity()) return;
       var now = Date.now();
-      // Arrière-plan récent (< 2 min) : même rythme rapide, tant
-      // qu'iOS laisse le JavaScript tourner, pour notifier dès
-      // l'arrivée. Ensuite on espace à 15 s (iOS suspend de toute
-      // façon l'appli fermée : pas de notification instantanée
-      // sans serveur Web Push VAPID).
-      if (document.hidden && hiddenSince
-          && now - hiddenSince > 120000 && now - lastPollAt < 15000) {
-        return;
-      }
-      lastPollAt = now;
-      receive(false);
+      // 1) File prioritaire toujours d'abord.
       retryPendingThrottled();
+      // 2) Envoi en cours ou cooldown 429 : aucun relevé,
+      // amis, accusé, profil ou story.
+      if (client.nonEssentialPaused()) return;
+      var interval = document.hidden ? 30000
+        : currentView === 'chat' ? 3000 : 8000;
+      if (now - lastReceiveAt >= interval) {
+        lastPollAt = now;
+        receive(false);
+      }
       checkAcksThrottled(false);
       maybeSendSeen();
     }, POLL_MS);
@@ -1645,7 +1694,7 @@
     // synchrone dans le geste d'ouverture (exige par iOS).
     $('composerText').focus();
     // Profil du contact (nom/photo/feat) en arrière-plan, throttlé.
-    client.refreshContactProfile(pseudo, true).then(function () {
+    client.refreshContactProfile(pseudo, false).then(function () {
       if (currentView === 'chat' && openPseudo === pseudo) {
         renderChatHeader();
       }
@@ -1789,7 +1838,14 @@
       renderMyProfile();
       toast('Photo de profil enregistrée.');
     } catch (e) {
-      toast('Impossible d\'enregistrer cette photo (' + e.message + ').');
+      renderMyProfile();
+      if (client.hasPendingAvatar()) {
+        schedulePriorityRetry(e.retryAfterMs || 60000);
+        toast('Photo gardée en file : elle partira toute seule '
+          + 'dès que le serveur répond.', 8000);
+      } else {
+        toast('Impossible d\'enregistrer cette photo (' + e.message + ').');
+      }
     }
     busy(false);
   }
@@ -1799,7 +1855,13 @@
       await client.removeAvatar();
       renderMyProfile();
       toast('Photo de profil supprimée.');
-    } catch (e) { toast(e.message); }
+    } catch (e) {
+      renderMyProfile();
+      if (client.hasPendingAvatar()) {
+        schedulePriorityRetry(e.retryAfterMs || 60000);
+        toast('Suppression gardée en file, réessai automatique.', 8000);
+      } else toast(e.message);
+    }
     busy(false);
   }
 
@@ -1984,6 +2046,7 @@ client.markSent(openPseudo, id);
           return;
         } catch (e2) { toast(e2.message); return; }
       }
+      if (e.rateLimited) schedulePriorityRetry(e.retryAfterMs);
       toast(e.message + ' Le message reste en attente et repartira tout seul.');
     }
   }
@@ -2017,6 +2080,7 @@ client.markSent(openPseudo, id);
           client.markSent(pseudo, id);
         } catch (e2) { toast(e2.message); }
       } else {
+        if (e.rateLimited) schedulePriorityRetry(e.retryAfterMs);
         toast(e.message
           + ' Le média reste en attente et repartira tout seul.');
       }
@@ -2537,7 +2601,7 @@ client.markSent(openPseudo, id);
     $('customNameBox').classList.add('hidden');
     renderContactSheet();
     $('contactOverlay').classList.remove('hidden');
-    client.refreshContactProfile(contactSheetPseudo, true)
+    client.refreshContactProfile(contactSheetPseudo, false)
       .then(function () {
         renderContactSheet();
         renderChatHeader();
@@ -2558,11 +2622,23 @@ client.markSent(openPseudo, id);
   function openSettings() {
     $('myPseudoInfo').textContent = client.myPseudo()
       ? 'Ton compte : ' + displayId(client.myPseudo()) : '';
+    var d = client.quotaDiagnostic();
+    $('quotaDiagnostic').textContent = 'Diagnostic quota : '
+      + d.requestsLastMinute + ' requête(s) sur la dernière minute · '
+      + 'dernière limite 429 : '
+      + (d.last429At ? new Date(d.last429At).toLocaleTimeString('fr-FR') : 'aucune')
+      + ' · pause non essentielle : '
+      + (d.cooldownMs > 0 ? Math.ceil(d.cooldownMs / 1000) + ' s restantes'
+        : d.priorityActive ? 'envoi prioritaire en cours' : 'non')
+      + ' · messages en file : ' + d.pendingMessages
+      + ' · photo en file : ' + (d.pendingAvatar ? 'oui' : 'non')
+      + '. Quota serveur partagé : 10 000 requêtes/jour.';
     renderMyProfile();
     updateNotifUi();
     show('info');
   }
   $('infoBtn').addEventListener('click', openContactSheet);
+  $('chatIdentity').addEventListener('click', openContactSheet);
   $('contactClose').addEventListener('click', closeContactSheet);
   $('contactOverlay').addEventListener('click', function (e) {
     if (e.target === $('contactOverlay')) closeContactSheet();
