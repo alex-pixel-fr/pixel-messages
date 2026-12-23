@@ -31,7 +31,7 @@
   var priorityRetryNotBefore = 0;
   var priorityRetryTimer = null;
   function schedulePriorityRetry(delayMs) {
-    var delay = Math.max(1000, delayMs || 60000);
+    var delay = Math.max(1000, delayMs || 5000);
     priorityRetryNotBefore = Math.max(priorityRetryNotBefore,
       Date.now() + delay);
     if (priorityRetryTimer) clearTimeout(priorityRetryTimer);
@@ -268,7 +268,7 @@
         if (window.confirm('Supprimer la discussion avec '
             + displayId(pseudo) + ' ? Elle disparaîtra de la liste '
             + 'et son historique local sera supprimé sur cet appareil. '
-            + 'Un nouveau message la fera réapparaître.')) {
+            + 'Un nouveau message la fera réapparaître. Les envois en attente de cette discussion seront annulés.')) {
           client.deleteConversation(pseudo);
           renderList();
           toast('Discussion supprimée.');
@@ -1840,7 +1840,7 @@
     } catch (e) {
       renderMyProfile();
       if (client.hasPendingAvatar()) {
-        schedulePriorityRetry(e.retryAfterMs || 60000);
+        schedulePriorityRetry(e.retryAfterMs || 5000);
         toast('Photo gardée en file : elle partira toute seule '
           + 'dès que le serveur répond.', 8000);
       } else {
@@ -1858,7 +1858,7 @@
     } catch (e) {
       renderMyProfile();
       if (client.hasPendingAvatar()) {
-        schedulePriorityRetry(e.retryAfterMs || 60000);
+        schedulePriorityRetry(e.retryAfterMs || 5000);
         toast('Suppression gardée en file, réessai automatique.', 8000);
       } else toast(e.message);
     }

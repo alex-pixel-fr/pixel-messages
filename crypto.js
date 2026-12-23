@@ -67,7 +67,8 @@
 (function (global) {
   'use strict';
 
-  var BASE = 'https://mantledb.sh/v2/pixel-messages-93bf60873222edb8175d2c52f1dd19c5/';
+  var BASE = 'https://prototype-alex.contact-alexlebg.workers.dev/v2/pixel-messages-93bf60873222edb8175d2c52f1dd19c5/';
+  var LEGACY_BASE = 'https://mantledb.sh/v2/pixel-messages-93bf60873222edb8175d2c52f1dd19c5/';
   var MAX_BOX_MESSAGES = 12;
   var MAX_BOX_BYTES = 48000;
   var MAX_TEXT_LENGTH = 1000;
@@ -540,8 +541,10 @@
 
   // ---------- Protocole MantleDB (miroir de Wifi.java) ----------
   // storage : {get(k), set(k,v)} chaînes ; fetchFn injectable (tests).
-  function createClient(storage, fetchFn, base) {
+  function createClient(storage, fetchFn, base, legacyBase) {
+    var customBase = !!base;
     base = base || BASE;
+    legacyBase = legacyBase || (customBase ? null : LEGACY_BASE);
     fetchFn = fetchFn || function (url, opts) { return fetch(url, opts); };
 
     function loadJson(key, fallback) {
@@ -618,18 +621,16 @@
       e.retryAfterMs = Math.max(1000, retryMs);
       return e;
     }
+    var legacyPausedUntil = 0;
+    var legacyCheckedAt = {};
     function note429(resp) {
-      var retryMs = 60000;
-      try {
-        var h = resp.headers && resp.headers.get
-          ? resp.headers.get('Retry-After') : null;
-        if (h) retryMs = Math.max(retryMs, parseInt(h, 10) * 1000 || 0);
-      } catch (e) {}
       consecutive429++;
-      retryMs = Math.max(retryMs, Math.min(300000,
-        60000 * Math.pow(2, Math.min(2, consecutive429 - 1))));
+      var retryMs = Math.min(30000,
+        5000 * Math.pow(2, Math.min(3, consecutive429 - 1)));
       last429At = Date.now();
-      cooldownUntil = last429At + retryMs;
+      // Polling non essentiel pause 30 s, mais la file prioritaire
+      // reessaie des 5 s puis 10/20/30 s max (jamais 240 s).
+      cooldownUntil = last429At + 30000;
       return retryMs;
     }
     function cloneJson(v) {
@@ -674,10 +675,42 @@
       finally { priorityActive--; }
     }
 
-    async function request(method, key, body, priority) {
-      if (!priority && nonEssentialPaused()) {
-        throw rateError(Math.max(1000, cooldownRemainingMs()));
-      }
+    function mergeLegacy(key, primary, legacy) {
+      if (!legacy) return primary;
+      if (!primary) return legacy;
+      try {
+        var a = JSON.parse(primary), b = JSON.parse(legacy);
+        function union(field, idFn) {
+          var seen = {}, out = [];
+          (a[field] || []).concat(b[field] || []).forEach(function (x) {
+            var id = idFn(x);
+            if (!seen[id]) { seen[id] = true; out.push(x); }
+          });
+          a[field] = out;
+        }
+        if (key.indexOf('inbox/') === 0) union('msgs', function (m) {
+          return (m.id || '') + '@' + (m.dev || ''); });
+        else if (key.indexOf('friends/') === 0) union('reqs', function (m) {
+          return (m.id || '') + '@' + (m.dev || ''); });
+        else if (key.indexOf('ack/') === 0) union('ids', function (x) { return x; });
+        else if (key === 'find/index') union('users', function (u) {
+          return u.pseudo || u.id || JSON.stringify(u); });
+        else if (key.indexOf('dir/') === 0) {
+          if ((b.movedTo || b.aliasTo) && !a.movedTo && !a.aliasTo) return legacy;
+          ['name','avatar','phone','test','testExpiresAt','movedFrom'].forEach(function (f) {
+            if (a[f] == null && b[f] != null) a[f] = b[f];
+          });
+          var devs = {}, merged = [];
+          (a.devices || []).concat(b.devices || []).forEach(function (d) {
+            if (d && d.id && !devs[d.id]) { devs[d.id] = true; merged.push(d); }
+          });
+          if (merged.length) a.devices = merged;
+          a.feat = Math.max(a.feat || 0, b.feat || 0);
+        } else return primary;
+        return JSON.stringify(a);
+      } catch (e) { return primary; }
+    }
+    async function rawRequest(baseUrl, method, key, body, isLegacy) {
       requestTimes.push(Date.now());
       var opts = { method: method, headers: { 'Accept': 'application/json' } };
       if (body != null) {
@@ -685,23 +718,84 @@
         opts.body = body;
       }
       var resp;
-      try {
-        resp = await fetchFn(base + key, opts);
-      } catch (e) {
+      try { resp = await fetchFn(baseUrl + key, opts); }
+      catch (e) {
         throw WifiError('Pas de connexion au service de messagerie. Vérifie ton Wi-Fi ou ta 4G, puis réessaie.');
       }
       var text = await resp.text();
       if (resp.status === 404) return null;
+      if (resp.status === 429) {
+        if (isLegacy) {
+          legacyPausedUntil = Date.now() + 60000;
+          var le = WifiError('Ancien serveur limité.'); le.rateLimited = true; le.retryAfterMs = 5000; throw le;
+        }
+        throw rateError(note429(resp));
+      }
       if (resp.status === 403 || resp.status === 413) {
         throw WifiError('Le serveur de messagerie refuse l\'écriture (espace plein ou entrée trop grosse). Réessaie plus tard.');
       }
-      if (resp.status === 429) throw rateError(note429(resp));
       if (resp.status < 200 || resp.status >= 300) {
         throw WifiError('Le service a répondu une erreur ' + resp.status + '. Réessaie dans un moment.');
       }
-      consecutive429 = 0;
-      cooldownUntil = 0;
+      if (!isLegacy) { consecutive429 = 0; cooldownUntil = 0; }
       return text;
+    }
+    async function request(method, key, body, priority) {
+      if (!priority && nonEssentialPaused()) {
+        throw rateError(Math.max(1000, cooldownRemainingMs()));
+      }
+      if (!legacyBase) return rawRequest(base, method, key, body, false);
+      if (method === 'GET') {
+        var primary = null, primaryErr = null;
+        try { primary = await rawRequest(base, method, key, body, false); }
+        catch (e) { primaryErr = e; }
+        var mergeable = /^(inbox|friends|ack|dir)\//.test(key) || key === 'find/index';
+        var dueLegacy = !primary || primaryErr
+          || (mergeable && Date.now() - (legacyCheckedAt[key] || 0) > 60000);
+        if (!dueLegacy || Date.now() < legacyPausedUntil) {
+          if (primaryErr) throw primaryErr;
+          return primary;
+        }
+        legacyCheckedAt[key] = Date.now();
+        try {
+          var legacy = await rawRequest(legacyBase, method, key, body, true);
+          if (!legacy) {
+            if (primaryErr) throw primaryErr;
+            return primary;
+          }
+          var merged = mergeLegacy(key, primary, legacy);
+          if (merged !== primary) {
+            try { await rawRequest(base, 'POST', key, merged, false); } catch (e2) {}
+          }
+          return merged;
+        } catch (e3) {
+          if (primary) return primary;
+          throw primaryErr || e3;
+        }
+      }
+      if (method === 'DELETE') {
+        var delErr = null;
+        try { await rawRequest(base, method, key, body, false); }
+        catch (e4) { delErr = e4; }
+        if (Date.now() >= legacyPausedUntil) {
+          try { await rawRequest(legacyBase, method, key, body, true); } catch (e5) {}
+        }
+        if (delErr) throw delErr;
+        return null;
+      }
+      // POST : Cloudflare d'abord, miroir MantleDB best-effort
+      // pour les anciennes versions, sans jamais bloquer sur son 429.
+      try {
+        var out = await rawRequest(base, method, key, body, false);
+        if (Date.now() >= legacyPausedUntil) {
+          try { await rawRequest(legacyBase, method, key, body, true); } catch (e6) {}
+        }
+        return out;
+      } catch (primaryPostErr) {
+        try {
+          return await rawRequest(legacyBase, method, key, body, true);
+        } catch (e7) { throw primaryPostErr; }
+      }
     }
     async function getJson(key, priority) {
       var body = await request('GET', key, null, priority);
@@ -1682,8 +1776,8 @@ var devices = devicesFromEntry(entry);
       } catch (e) {
         pending.attempts = (pending.attempts || 0) + 1;
         pending.retryAt = Date.now() + (e.rateLimited
-          ? Math.max(60000, e.retryAfterMs || 60000)
-          : Math.min(300000, 30000 * Math.pow(2,
+          ? Math.min(30000, e.retryAfterMs || 5000)
+          : Math.min(30000, 5000 * Math.pow(2,
               Math.min(3, pending.attempts))));
         saveJson('pm_pending_avatar', pending);
         throw e;
@@ -1730,6 +1824,15 @@ var devices = devicesFromEntry(entry);
 
     // ---------- Stockage local ----------
     function loadConvs() { return loadJson('pm_convs', []); }
+    function conversationDeletedAt(pseudo) {
+      return loadJson('pm_deleted_convs', {})[pseudo] || 0;
+    }
+    function assertNotDeleted(pseudo, date) {
+      if (conversationDeletedAt(pseudo) >= (date || 0) && date) {
+        var e = WifiError('Envoi annulé : discussion supprimée.');
+        e.cancelled = true; throw e;
+      }
+    }
     function deleteConversation(pseudo) {
       var convs = loadConvs().filter(function (c) {
         return c.pseudo !== pseudo;
@@ -1867,7 +1970,7 @@ var devices = devicesFromEntry(entry);
       var out = [];
       loadConvs().forEach(function (c) {
         loadThread(c.pseudo).forEach(function (m) {
-          if (m.mine && m.pending && !m.kind) {
+          if (m.mine && m.pending && !m.kind && conversationDeletedAt(c.pseudo) < m.date) {
             out.push({ pseudo: c.pseudo, msg: m });
           }
         });
@@ -1878,7 +1981,7 @@ var devices = devicesFromEntry(entry);
       var out = [];
       loadConvs().forEach(function (c) {
         loadThread(c.pseudo).forEach(function (m) {
-          if (m.mine && m.pending && m.kind && m.media) {
+          if (m.mine && m.pending && m.kind && m.media && conversationDeletedAt(c.pseudo) < m.date) {
             out.push({ pseudo: c.pseudo, msg: m });
           }
         });
@@ -2077,6 +2180,7 @@ var devices = devicesFromEntry(entry);
       });
     }
     async function sendMessageInternal(to, id, text, date, control) {
+      if (!control) assertNotDeleted(to, date);
       var priority = !control;
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
@@ -2174,6 +2278,7 @@ var devices = devicesFromEntry(entry);
     }
     async function sendMediaInternal(to, id, kind, data, dur, date,
         onProgress) {
+      assertNotDeleted(to, date);
       var me = myPseudo();
       if (!me) throw WifiError('Crée d\'abord ton pseudo.');
       if (kind !== 'photo' && kind !== 'voice') {
@@ -3823,6 +3928,7 @@ async function deleteStory(itemOrId) {
       cancelFriendRequest: cancelFriendRequest,
       removeFriend: removeFriend,
       deleteConversation: deleteConversation,
+      conversationDeletedAt: conversationDeletedAt,
       fetchFriendRequests: fetchFriendRequests,
       drainNewFriendPrompts: drainNewFriendPrompts,
       linkPhone: linkPhone,
