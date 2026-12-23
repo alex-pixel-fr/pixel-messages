@@ -1875,6 +1875,14 @@
   }
 
   // ---------- Appels audio/video WebRTC (feat:7) ----------
+  // + appels audio natifs-relais CALL2 (feat:9, crypto.js) :
+  // si les deux côtés ont WebRTC, CALL1 inchangé ; sinon
+  // contact acalls feat>=9 (Android 4.4.4/5 natif…) = CALL2,
+  // média mu-law 8 kHz chiffré AES-256-CTR via
+  // call/<relay>/a|b (POST ~200 ms fenêtre 10 chunks de
+  // 100 ms, GET opposé ~150 ms, latence ~0,5-1 s). Vidéo :
+  // WebRTC seulement, proposition audio si contact relais
+  // seul. Même UI/sonnerie/durée/mute que CALL1.
   // Video : media:"video" CALL1 + devices[].video (crypto.js),
   // camera avant par defaut, bascule avant/arriere par
   // replaceTrack, coupure camera = track.enabled=false.
@@ -1897,6 +1905,27 @@
   }
   function callMedia(c) {
     return c && c.video ? 'video' : 'audio';
+  }
+  // Signal sortant pour un appel en cours : CALL2 (v:2) si
+  // transport relais, sinon CALL1. key/relay seulement dans
+  // l'offer (ajoutés par l'appelant, jamais ici).
+  function callSignalFor(c, kind) {
+    var sig = { id: c.id, kind: kind, ts: Date.now(),
+      media: callMedia(c) };
+    if (c.transport === 'relay') {
+      sig.v = 2;
+      sig.transport = 'relay';
+      sig.media = 'audio';
+    }
+    return sig;
+  }
+  // Réponse à un signal reçu (busy/decline/end tardif) :
+  // même transport que le signal d'origine.
+  function signalReplyFor(sig, kind) {
+    var out = { id: sig.id, kind: kind, ts: Date.now(),
+      media: sig.media || 'audio' };
+    if (sig.v === 2) { out.v = 2; out.transport = 'relay'; }
+    return out;
   }
   function setCallStatus(text) {
     $('callStatus').textContent = text;
@@ -1965,13 +1994,16 @@
   // compatible appels (Android < 6 signalé nommément).
   function callUnsupportedMessage(peer, support) {
     var name = titleFor(peer);
-    if (support && support.androidTooOld && !support.hasIosOrWeb) {
+    if (support && support.androidTooOld && !support.hasIosOrWeb
+        && !support.canRelayCall) {
       var d = support.androidTooOld;
       var osLabel = d.os || (d.sdk ? 'sdk ' + d.sdk : '');
-      return name + ' est sur un Android trop ancien pour les '
-        + 'appels audio' + (osLabel ? ' (' + osLabel + ')' : '')
-        + ' : il faut Android 6 minimum. Tu peux lui envoyer '
-        + 'un message vocal à la place.';
+      return name + ' est sur un Android ancien'
+        + (osLabel ? ' (' + osLabel + ')' : '')
+        + ' : les appels audio y passent par le relais '
+        + '(Android 4.4 minimum), mais son appli Pixel '
+        + 'Messages n\'est pas encore à jour. Demande-lui de '
+        + 'la mettre à jour, ou envoie-lui un message vocal.';
     }
     if (support && support.hasAndroid && !support.hasIosOrWeb) {
       return name + ' ne peut pas encore recevoir d\'appels '
@@ -2011,6 +2043,7 @@
     clearTimeout(c.connectTimer);
     clearTimeout(c.disconnectTimer);
     clearInterval(c.durationTimer);
+    stopRelayMedia(c);
     stopCallTracks(c);
     if (c.pc) {
       try {
@@ -2035,8 +2068,8 @@
   }
   function failCall(c, message) {
     if (!c || call !== c) return;
-    sendCallSignalQuiet(c.peer,
-      { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
+    sendCallSignalQuiet(c.peer, callSignalFor(c, 'end'),
+      c.peerDev);
     cleanupCall(c, message);
   }
   function startCallDurationTimer(c) {
@@ -2188,6 +2221,274 @@
     }
     return null;
   }
+
+  // ---------- Média relais CALL2 (mu-law 8 kHz) ----------
+  // Capture : getUserMedia (echoCancellation/
+  // noiseSuppression, getCallStream) + ScriptProcessor
+  // (compat Safari iOS, pas d'AudioWorklet), downsample
+  // vers 8000 Hz, chunks 100 ms = 800 échantillons mu-law,
+  // AES-256-CTR (crypto.js relayCrypt), POST fenêtre des
+  // 10 derniers ~toutes les 200 ms. Lecture : GET opposé
+  // ~toutes les 150 ms, décodage, AudioBuffer 8 kHz
+  // schedulés avec ~350 ms de jitter ; trou = silence
+  // (5 chunks max) puis saut, retard > ~1,2 s = chunk jeté.
+  // Mute = chunks silence, seq continu. AudioContext créé/
+  // repris dans le geste appeler/accepter (exigence iOS),
+  // réutilisé d'un appel à l'autre, suspendu au nettoyage.
+  var relayAudioCtx = null;
+  function ensureRelayAudioContext() {
+    if (!relayAudioCtx) {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      try { relayAudioCtx = new AC(); }
+      catch (e) { return null; }
+    }
+    if (relayAudioCtx.state === 'suspended'
+        && relayAudioCtx.resume) {
+      var resumed = relayAudioCtx.resume();
+      if (resumed && resumed.catch) resumed.catch(function () {});
+    }
+    return relayAudioCtx;
+  }
+  function suspendRelayAudioContext() {
+    if (relayAudioCtx && relayAudioCtx.state === 'running'
+        && relayAudioCtx.suspend) {
+      var done = relayAudioCtx.suspend();
+      if (done && done.catch) done.catch(function () {});
+    }
+  }
+  function relaySide(c) {
+    return c.direction === 'out' ? 'a' : 'b';
+  }
+  function relayPeerSide(c) {
+    return c.direction === 'out' ? 'b' : 'a';
+  }
+  function startRelayMedia(c) {
+    if (c.relayMedia) return true;
+    var ctx = ensureRelayAudioContext();
+    if (!ctx || !c.localStream || !ctx.createScriptProcessor
+        || !ctx.createMediaStreamSource) {
+      return false;
+    }
+    var r = {
+      ctx: ctx, seqOut: 0, nextSeqIn: 0, outChunks: [],
+      inBuffer: [], samplesPerChunk: Math.round(ctx.sampleRate / 10),
+      playAt: 0, sources: [], stopped: false,
+      lastChunkAt: Date.now(), postedSeq: -1, lastPostAt: 0,
+      posting: false, polling: false, postNotBefore: 0,
+      pollNotBefore: 0, postErrors: 0, pollErrors: 0,
+      encChain: Promise.resolve(), decChain: Promise.resolve(),
+      source: null, processor: null, gain: null,
+      postTimer: null, pollTimer: null
+    };
+    c.relayMedia = r;
+    c.relayStarted = true;
+    try {
+      r.source = ctx.createMediaStreamSource(c.localStream);
+      r.processor = ctx.createScriptProcessor(4096, 1, 1);
+      // Gain 0 vers la destination : garde le processeur
+      // actif (Safari) sans renvoyer le micro aux haut-parleurs.
+      r.gain = ctx.createGain();
+      r.gain.gain.value = 0;
+      r.processor.onaudioprocess = function (ev) {
+        if (r.stopped || call !== c) return;
+        var data = ev.inputBuffer.getChannelData(0);
+        for (var i = 0; i < data.length; i++) {
+          r.inBuffer.push(data[i]);
+        }
+        while (r.inBuffer.length >= r.samplesPerChunk) {
+          queueRelayChunk(c,
+            r.inBuffer.splice(0, r.samplesPerChunk));
+        }
+      };
+      r.source.connect(r.processor);
+      r.processor.connect(r.gain);
+      r.gain.connect(ctx.destination);
+    } catch (e) {
+      c.relayMedia = null;
+      return false;
+    }
+    r.postTimer = setInterval(function () {
+      postRelayChunks(c);
+    }, 200);
+    r.pollTimer = setInterval(function () {
+      pollRelayChunks(c);
+    }, 150);
+    pollRelayChunks(c);
+    return true;
+  }
+  function queueRelayChunk(c, block) {
+    var r = c.relayMedia;
+    if (!r || r.stopped) return;
+    var seq = r.seqOut++;
+    var plain;
+    if (c.muted) {
+      plain = new Uint8Array(800);
+      for (var i = 0; i < 800; i++) plain[i] = 0xff; // silence mu-law
+    } else {
+      var samples = PM.resampleMono(
+        Float32Array.from(block), r.ctx.sampleRate, 8000);
+      if (samples.length !== 800) {
+        var fixed = new Float32Array(800);
+        fixed.set(samples.subarray(0,
+          Math.min(800, samples.length)));
+        samples = fixed;
+      }
+      plain = PM.muLawEncode(samples);
+    }
+    // Chaîne de promesses : ordre des seq préservé même si
+    // WebCrypto répond dans le désordre.
+    r.encChain = r.encChain.then(async function () {
+      var ct = await PM.relayCrypt(c.relayKeyBytes, seq,
+        relaySide(c), plain);
+      r.outChunks = PM.relayWindow(r.outChunks.concat(
+        [{ s: seq, d: PM._crypto.b64(ct) }]), 10);
+    }).catch(function () { /* chunk perdu : trou comblé en face */ });
+  }
+  async function postRelayChunks(c) {
+    var r = c.relayMedia;
+    if (!r || r.stopped || r.posting
+        || Date.now() < r.postNotBefore) return;
+    var payload = PM.relayPayload(r.outChunks, 10);
+    if (payload.seq < 0) return;
+    // Fenêtre inchangée (micro en pause) : heartbeat 1 s
+    // seulement, pour ne pas brûler le quota du relais.
+    if (payload.seq === r.postedSeq
+        && Date.now() - r.lastPostAt < 1000) return;
+    r.posting = true;
+    try {
+      await client.callRelayPost(c.relayId, relaySide(c),
+        payload);
+      r.postedSeq = payload.seq;
+      r.lastPostAt = Date.now();
+      r.postErrors = 0;
+    } catch (e) {
+      r.postErrors++;
+      r.postNotBefore = Date.now()
+        + ((e && e.retryAfterMs) || Math.min(5000,
+          400 * Math.pow(2, Math.min(4, r.postErrors))));
+    } finally {
+      r.posting = false;
+    }
+  }
+  function relayAliveCheck(c) {
+    var r = c.relayMedia;
+    if (r && !r.stopped && c.state === 'active'
+        && Date.now() - r.lastChunkAt > 20000) {
+      failCall(c, 'Appel interrompu (relais sans réponse '
+        + 'depuis 20 s). Réessaie ou envoie un vocal.');
+      return false;
+    }
+    return true;
+  }
+  async function pollRelayChunks(c) {
+    var r = c.relayMedia;
+    if (!r || r.stopped || r.polling
+        || Date.now() < r.pollNotBefore) return;
+    r.polling = true;
+    try {
+      var payload = await client.callRelayGet(c.relayId,
+        relayPeerSide(c));
+      r.pollErrors = 0;
+      if (r.stopped || call !== c) return;
+      PM.relayChunksFrom(payload, r.nextSeqIn)
+        .forEach(function (chunk) {
+          queueRelayPlayback(c, chunk);
+        });
+      relayAliveCheck(c);
+    } catch (e) {
+      r.pollErrors++;
+      r.pollNotBefore = Date.now()
+        + ((e && e.retryAfterMs) || Math.min(5000,
+          400 * Math.pow(2, Math.min(4, r.pollErrors))));
+      relayAliveCheck(c);
+    } finally {
+      r.polling = false;
+    }
+  }
+  function queueRelayPlayback(c, chunk) {
+    var r = c.relayMedia;
+    if (!r || chunk.s < r.nextSeqIn) return;
+    var gap = chunk.s - r.nextSeqIn;
+    r.nextSeqIn = chunk.s + 1;
+    r.lastChunkAt = Date.now();
+    r.decChain = r.decChain.then(async function () {
+      if (r.stopped || call !== c) return;
+      if (gap > 0) {
+        // Trou : silence borné, puis on saute le retard.
+        var silence = Math.min(gap, 5);
+        for (var i = 0; i < silence; i++) {
+          scheduleRelaySamples(c, new Float32Array(800));
+        }
+      }
+      var ct;
+      try { ct = PM._crypto.unb64(chunk.d); }
+      catch (e) { return; }
+      var plain = await PM.relayCrypt(c.relayKeyBytes,
+        chunk.s, relayPeerSide(c), ct);
+      scheduleRelaySamples(c, PM.muLawDecode(plain));
+    }).catch(function () { /* chunk illisible : ignoré */ });
+  }
+  function scheduleRelaySamples(c, samples) {
+    var r = c.relayMedia;
+    if (!r || r.stopped) return;
+    var ctx = r.ctx;
+    var now = ctx.currentTime;
+    if (!r.playAt || r.playAt < now + 0.05) {
+      r.playAt = now + 0.35; // jitter ~350 ms
+    }
+    if (r.playAt > now + 1.2) return; // trop de retard : jeté
+    var buffer;
+    try {
+      buffer = ctx.createBuffer(1, samples.length, 8000);
+      buffer.getChannelData(0).set(samples);
+    } catch (e) {
+      // Safari ancien refuse parfois 8 kHz : rééchantillonner
+      // à la fréquence du contexte.
+      var up = PM.resampleMono(samples, 8000, ctx.sampleRate);
+      buffer = ctx.createBuffer(1, up.length, ctx.sampleRate);
+      buffer.getChannelData(0).set(up);
+    }
+    var src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.connect(ctx.destination);
+    r.sources.push(src);
+    src.onended = function () {
+      var i = r.sources.indexOf(src);
+      if (i >= 0) r.sources.splice(i, 1);
+    };
+    src.start(r.playAt);
+    r.playAt += samples.length / 8000;
+  }
+  function stopRelayMedia(c) {
+    if (!c) return;
+    var r = c.relayMedia;
+    if (r) {
+      r.stopped = true;
+      clearInterval(r.postTimer);
+      clearInterval(r.pollTimer);
+      if (r.processor) r.processor.onaudioprocess = null;
+      [r.source, r.processor, r.gain].forEach(function (node) {
+        if (node) {
+          try { node.disconnect(); } catch (e) {}
+        }
+      });
+      r.sources.forEach(function (src) {
+        try { src.stop(); } catch (e) {}
+      });
+      r.sources = [];
+      c.relayMedia = null;
+      suspendRelayAudioContext();
+    }
+    // DELETE de son côté du relais, best effort, seulement
+    // si le média avait démarré (sinon rien n'a été déposé).
+    if (c.transport === 'relay' && c.relayId && c.relayStarted
+        && client.callRelayDelete) {
+      client.callRelayDelete(c.relayId, relaySide(c))
+        .catch(function () {});
+      c.relayStarted = false;
+    }
+  }
   async function startCall(peer, video) {
     if (!peer) return;
     if (call) {
@@ -2198,8 +2499,16 @@
       toast('Termine d\'abord ton message vocal.');
       return;
     }
-    if (!myCallCaps().calls
-        || (video && !myCallCaps().video)) {
+    var caps = myCallCaps();
+    if (!video) {
+      // Geste utilisateur : créer/reprendre l'AudioContext du
+      // relais maintenant (iOS), même si CALL1 gagne ensuite
+      // (il sera suspendu). Sans ça, un appel relais vers un
+      // Android 4.4 resterait muet sur iPhone.
+      ensureRelayAudioContext();
+    }
+    if ((video && !caps.video)
+        || (!video && !caps.calls && !caps.acalls)) {
       showCallNotice(peer, 'Les appels '
         + (video ? 'vidéo' : 'audio') + ' ne sont pas '
         + 'disponibles dans ce navigateur (WebRTC ou micro '
@@ -2225,32 +2534,71 @@
         + 'quand son compte existera.');
       return;
     }
+    var canAudioHere = (caps.calls && info.support.canCall)
+      || (caps.acalls && info.support.canRelayCall);
     if (video && !info.support.canVideoCall) {
+      // Vidéo = WebRTC seulement. Contact relais seul
+      // (Android 4.4.4/5) : message clair + audio proposé.
       showCallNotice(peer, titleFor(peer)
-        + ' ne peut pas recevoir d\'appel vidéo : aucun de '
-        + 'ses appareils n\'a Pixel Messages à jour avec '
-        + 'les appels vidéo et une caméra (Android 6 '
-        + 'minimum côté Android). '
-        + (info.support.canCall
+        + ' ne peut pas recevoir d\'appel vidéo : '
+        + (info.support.canRelayCall && !info.support.canCall
+          ? 'son appareil ne fait que les appels audio '
+            + 'relais (pas de WebRTC, ex. Android 4.4/5). '
+          : 'aucun de ses appareils n\'a Pixel Messages à '
+            + 'jour avec les appels vidéo et une caméra. ')
+        + (canAudioHere
           ? 'Tu peux l\'appeler en audio à la place.'
           : 'Envoie-lui un message vocal à la place.'),
-        info.support.canCall);
+        canAudioHere);
       return;
     }
-    if (!info.support.canCall) {
-      showCallNotice(peer,
-        callUnsupportedMessage(peer, info.support));
-      return;
+    // Choix du transport audio : CALL1 si les deux côtés ont
+    // WebRTC, sinon CALL2 relais si le contact est acalls.
+    var transport = 'webrtc';
+    if (!video) {
+      if (caps.calls && info.support.canCall) {
+        transport = 'webrtc';
+      } else if (caps.acalls && info.support.canRelayCall) {
+        transport = 'relay';
+      } else if (info.support.canRelayCall && !caps.acalls) {
+        showCallNotice(peer, titleFor(peer)
+          + ' ne peut recevoir que des appels audio relais '
+          + '(appareil sans WebRTC), et ce navigateur ne sait '
+          + 'pas les faire (micro/AudioContext absent ou page '
+          + 'non sécurisée). Ouvre Pixel Messages en https '
+          + 'dans un navigateur récent, ou envoie un vocal.');
+        return;
+      } else if (info.support.canCall && !caps.calls) {
+        showCallNotice(peer, 'Les appels audio WebRTC ne '
+          + 'sont pas disponibles dans ce navigateur, et '
+          + titleFor(peer) + ' n\'a pas d\'appareil compatible '
+          + 'relais. Ouvre Pixel Messages en https dans un '
+          + 'navigateur récent, ou envoie un message vocal.');
+        return;
+      } else {
+        showCallNotice(peer,
+          callUnsupportedMessage(peer, info.support));
+        return;
+      }
     }
+    if (transport === 'webrtc') suspendRelayAudioContext();
     var c = {
       id: newId(), peer: info.pseudo || peer, peerDev: '',
       direction: 'out', state: 'calling', pc: null,
       localStream: null, remoteStream: null, muted: false,
       video: !!video, cameraOn: true, facing: 'user',
-      downgraded: false,
+      downgraded: false, transport: transport,
+      relayId: '', relayKey: '', relayKeyBytes: null,
+      relayMedia: null, relayStarted: false,
       startedAt: 0, offerSent: false, offerAttempted: false,
       cancelled: false, known: true
     };
+    if (transport === 'relay') {
+      var secrets = PM.newRelaySecrets();
+      c.relayId = secrets.relay;
+      c.relayKey = secrets.key;
+      c.relayKeyBytes = PM._crypto.unb64(secrets.key);
+    }
     call = c;
     setCallStatus((video ? 'Appel vidéo de ' : 'Appel de ')
       + titleFor(c.peer) + '…');
@@ -2270,6 +2618,34 @@
       }
       if (call !== c) { stopCallTracks(c); return; }
       renderCallUi();
+      if (c.transport === 'relay') {
+        // Offer CALL2 (clé + relais dans l'offer E2E), média
+        // côté a seulement après l'answer.
+        setCallStatus('Sonnerie chez ' + titleFor(c.peer) + '…');
+        c.offerAttempted = true;
+        await client.sendCallSignal(c.peer, {
+          v: 2, transport: 'relay', id: c.id, kind: 'offer',
+          media: 'audio', key: c.relayKey, relay: c.relayId,
+          ts: Date.now()
+        });
+        c.relayKey = ''; // plus besoin du base64 après l'offer
+        c.offerSent = true;
+        if (call !== c) {
+          sendCallSignalQuiet(c.peer,
+            callSignalFor(c, 'end'), c.peerDev);
+          return;
+        }
+        c.ringTimer = setTimeout(function () {
+          if (call === c && c.state === 'calling') {
+            sendCallSignalQuiet(c.peer,
+              callSignalFor(c, 'end'), c.peerDev);
+            cleanupCall(c,
+              'Pas de réponse de ' + titleFor(c.peer) + '.');
+          }
+        }, CALL_RING_TIMEOUT_MS);
+        receive(false);
+        return;
+      }
       var pc = createCallPeer(c);
       c.localStream.getTracks().forEach(function (t) {
         pc.addTrack(t, c.localStream);
@@ -2289,13 +2665,13 @@
       c.offerSent = true;
       if (call !== c) {
         sendCallSignalQuiet(c.peer,
-          { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
+          callSignalFor(c, 'end'), c.peerDev);
         return;
       }
       c.ringTimer = setTimeout(function () {
         if (call === c && c.state === 'calling') {
           sendCallSignalQuiet(c.peer,
-            { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
+            callSignalFor(c, 'end'), c.peerDev);
           cleanupCall(c,
             'Pas de réponse de ' + titleFor(c.peer) + '.');
         }
@@ -2305,7 +2681,7 @@
       if (call !== c) return;
       if (c.offerAttempted) {
         sendCallSignalQuiet(c.peer,
-          { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
+          callSignalFor(c, 'end'), c.peerDev);
       }
       cleanupCall(c, callMicErrorMessage(e, false)
         || e.message || 'Appel impossible.');
@@ -2320,16 +2696,15 @@
     if (call) {
       if (call.id === sig.id) return; // doublon de la même offre
       sendCallSignalQuiet(entry.from,
-        { id: sig.id, kind: 'busy', ts: Date.now(),
-          media: sig.media },
-        entry.fromDev);
+        signalReplyFor(sig, 'busy'), entry.fromDev);
       return;
     }
-    if (!myCallCaps().calls) {
+    // CALL2 sonne même sans WebRTC, si le relais est possible
+    // ici (acalls) ; CALL1 exige WebRTC comme avant.
+    var relay = sig.v === 2;
+    if (relay ? !myCallCaps().acalls : !myCallCaps().calls) {
       sendCallSignalQuiet(entry.from,
-        { id: sig.id, kind: 'decline', ts: Date.now(),
-          media: sig.media },
-        entry.fromDev);
+        signalReplyFor(sig, 'decline'), entry.fromDev);
       toast('Appel de ' + titleFor(entry.from) + ' refusé : '
         + 'appels non disponibles dans ce navigateur.');
       return;
@@ -2341,6 +2716,10 @@
       localStream: null, remoteStream: null, muted: false,
       video: sig.media === 'video', cameraOn: true,
       facing: 'user', downgraded: false,
+      transport: relay ? 'relay' : 'webrtc',
+      relayId: relay ? sig.relay : '', relayKey: '',
+      relayKeyBytes: relay ? PM._crypto.unb64(sig.key) : null,
+      relayMedia: null, relayStarted: false,
       startedAt: 0, offerSdp: sig.sdp,
       known: entry.known !== false, cancelled: false
     };
@@ -2379,9 +2758,7 @@
       // l'appareil qui a répondu.
       if (sig.kind === 'answer') {
         sendCallSignalQuiet(entry.from,
-          { id: sig.id, kind: 'end', ts: Date.now(),
-            media: sig.media },
-          entry.fromDev);
+          signalReplyFor(sig, 'end'), entry.fromDev);
       }
       return;
     }
@@ -2393,12 +2770,25 @@
         // le libérer sans toucher à l'appel en cours.
         if (entry.fromDev && entry.fromDev !== c.peerDev) {
           sendCallSignalQuiet(c.peer,
-            { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) },
-            entry.fromDev);
+            callSignalFor(c, 'end'), entry.fromDev);
         }
         return;
       }
       c.peerDev = entry.fromDev || sig.fromDev || c.peerDev;
+      if (c.transport === 'relay') {
+        // Answer CALL2 reçue : média côté a dès maintenant.
+        clearTimeout(c.ringTimer);
+        c.state = 'active';
+        c.startedAt = Date.now();
+        setCallStatus('En appel');
+        startCallDurationTimer(c);
+        renderCallUi();
+        if (!startRelayMedia(c)) {
+          failCall(c, 'Audio relais indisponible dans ce '
+            + 'navigateur. Réessaie ou envoie un vocal.');
+        }
+        return;
+      }
       c.state = 'connecting';
       if (c.video && (sig.media !== 'video'
           || !/(^|\n)m=video /.test(sig.sdp || ''))) {
@@ -2453,6 +2843,9 @@
     if (!c || c.direction !== 'in' || c.state !== 'ringing') {
       return;
     }
+    // Geste accepter : AudioContext du relais repris ici,
+    // avant tout await (exigence iOS Safari).
+    if (c.transport === 'relay') ensureRelayAudioContext();
     c.state = 'connecting';
     clearTimeout(c.ringTimer);
     setCallStatus('Connexion…');
@@ -2473,6 +2866,29 @@
       }
       if (call !== c) { stopCallTracks(c); return; }
       renderCallUi();
+      if (c.transport === 'relay') {
+        // Answer CALL2, puis média côté b.
+        await client.sendCallSignal(c.peer,
+          callSignalFor(c, 'answer'), c.peerDev);
+        if (call !== c) {
+          sendCallSignalQuiet(c.peer,
+            callSignalFor(c, 'end'), c.peerDev);
+          return;
+        }
+        clearTimeout(c.connectTimer);
+        c.state = 'active';
+        c.startedAt = Date.now();
+        setCallStatus('En appel');
+        startCallDurationTimer(c);
+        renderCallUi();
+        if (!startRelayMedia(c)) {
+          failCall(c, 'Audio relais indisponible dans ce '
+            + 'navigateur.');
+          return;
+        }
+        receive(false);
+        return;
+      }
       var pc = createCallPeer(c);
       c.localStream.getTracks().forEach(function (t) {
         pc.addTrack(t, c.localStream);
@@ -2489,7 +2905,7 @@
       }, c.peerDev);
       if (call !== c) {
         sendCallSignalQuiet(c.peer,
-          { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
+          callSignalFor(c, 'end'), c.peerDev);
         return;
       }
       renderCallUi();
@@ -2497,10 +2913,9 @@
     } catch (e) {
       if (call !== c) return;
       var micMsg = callMicErrorMessage(e, true);
-      sendCallSignalQuiet(c.peer, {
-        id: c.id, kind: micMsg ? 'decline' : 'end',
-        ts: Date.now(), media: callMedia(c)
-      }, c.peerDev);
+      sendCallSignalQuiet(c.peer,
+        callSignalFor(c, micMsg ? 'decline' : 'end'),
+        c.peerDev);
       cleanupCall(c, micMsg
         || ('Impossible de répondre : '
           + (e.message || 'erreur')));
@@ -2510,7 +2925,7 @@
     var c = call;
     if (!c) return;
     sendCallSignalQuiet(c.peer,
-      { id: c.id, kind: 'decline', ts: Date.now(), media: callMedia(c) }, c.peerDev);
+      callSignalFor(c, 'decline'), c.peerDev);
     cleanupCall(c);
   }
   function hangupCall() {
@@ -2524,7 +2939,7 @@
     if (c.offerSent || c.direction === 'in'
         || c.state === 'active' || c.state === 'connecting') {
       sendCallSignalQuiet(c.peer,
-        { id: c.id, kind: 'end', ts: Date.now(), media: callMedia(c) }, c.peerDev);
+        callSignalFor(c, 'end'), c.peerDev);
     }
     cleanupCall(c);
   }
@@ -2579,9 +2994,16 @@
   function toggleCallMute() {
     if (!call || !call.localStream) return;
     call.muted = !call.muted;
-    call.localStream.getAudioTracks().forEach(function (t) {
-      t.enabled = !call.muted;
-    });
+    // Relais : ne pas couper la piste (le ScriptProcessor
+    // doit continuer, seq continu), les chunks partent en
+    // silence mu-law tant que muted.
+    if (call.transport === 'relay') {
+      ensureRelayAudioContext(); // geste : reprise iOS si suspendu
+    } else {
+      call.localStream.getAudioTracks().forEach(function (t) {
+        t.enabled = !call.muted;
+      });
+    }
     renderCallUi();
   }
 
@@ -4243,9 +4665,7 @@ client.markSent(openPseudo, id);
     if (call && (call.state === 'active'
         || call.state === 'connecting' || call.offerSent)) {
       sendCallSignalQuiet(call.peer,
-        { id: call.id, kind: 'end', ts: Date.now(),
-          media: callMedia(call) },
-        call.peerDev);
+        callSignalFor(call, 'end'), call.peerDev);
     }
   });
 
