@@ -456,6 +456,16 @@
   </div>
 </div>
 
+<div id="storyAudienceOverlay" class="hidden" role="dialog" aria-label="Audience de la story">
+  <div id="storyAudienceCard">
+    <h2>Qui peut voir ta story ?</h2>
+    <button class="story-audience-btn" data-story-audience="public" type="button"><strong>Public</strong><span>Tout le monde peut la voir</span></button>
+    <button class="story-audience-btn" data-story-audience="friends" type="button"><strong>Amis seulement</strong><span>Seuls tes amis peuvent la voir</span></button>
+    <button class="story-audience-btn" data-story-audience="private" type="button"><strong>Privée</strong><span>Que toi, personne d'autre</span></button>
+    <button id="storyAudienceCancel" class="link" type="button">Annuler</button>
+  </div>
+</div>
+
 <div id="contactOverlay" class="hidden" role="dialog" aria-label="Fiche contact">
   <div id="contactCard">
     <button id="contactClose" type="button" aria-label="Fermer">&#10005;</button>
@@ -464,6 +474,7 @@
     <div id="contactSheetPseudo" class="hint"></div>
     <div id="contactOriginal" class="hint hidden"></div>
     <div id="contactPhone" class="hidden"></div>
+    <button id="contactFriendBtn" class="friend-btn" type="button">Ajouter</button>
     <p class="hint">Appuie 1 seconde sur le nom pour le personnaliser juste pour toi.</p>
     <div id="customNameBox" class="hidden">
       <label>Nom juste pour toi

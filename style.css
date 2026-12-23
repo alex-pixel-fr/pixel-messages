@@ -556,11 +556,12 @@ button.link {
 .amis-menu-row:first-child { border-top: none; }
 .amis-menu-row span:first-child { flex: 1; }
 #menuMessageRequestsBtn {
-  position: relative; justify-content: center; padding: 9px 0;
+  position: relative; justify-content: flex-start; padding: 9px 0;
 }
 #menuMessageRequestsBtn span:first-child {
-  flex: none; text-align: center;
+  flex: 1; text-align: left;
 }
+#contactFriendBtn { margin-top: 16px; min-width: 180px; }
 #menuMessageRequestsBtn .count-circle {
   position: absolute; right: 0; flex: none;
   min-width: 26px; height: 26px; box-sizing: border-box;
@@ -621,3 +622,10 @@ button.link {
 @media (prefers-color-scheme: dark) {
   #avatarCropCard { background: #211f26; color: #e6e0e9; }
 }
+
+#storyAudienceOverlay{position:fixed;inset:0;z-index:65;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
+#storyAudienceOverlay.hidden{display:none}
+#storyAudienceCard{background:var(--surface,#fff);color:var(--text,#111);border-radius:28px;padding:20px;width:min(92vw,420px);box-sizing:border-box}
+.story-audience-btn{display:block;width:100%;text-align:left;border:1px solid #d7deea;background:transparent;color:inherit;border-radius:18px;padding:14px 16px;margin:10px 0;cursor:pointer;font:inherit}
+.story-audience-btn strong,.story-audience-btn span{display:block}
+.story-audience-btn span{opacity:.72;margin-top:3px}

@@ -1990,9 +1990,11 @@ var devices = devicesFromEntry(entry);
       // Discussion supprimée : sauf ami, un futur message de
       // cette personne repassera par Demandes de message.
       try {
-        var state = msgReqState();
-        var key = msgReqKey(state.accepted, pseudo);
-        if (key) { delete state.accepted[key]; saveMsgReqState(state); }
+        if (friendStateFor(pseudo) !== 'friend') {
+          var state = msgReqState();
+          var key = msgReqKey(state.accepted, pseudo);
+          if (key) { delete state.accepted[key]; saveMsgReqState(state); }
+        }
       } catch (e) {}
     }
     function touchConv(pseudo, lastBody, date, unreadDelta, resetUnread) {
@@ -3667,7 +3669,7 @@ async function cleanupMyExpiredStories() {
   }
   return active;
 }
-function storyAudiencePseudos() {
+function storyAudiencePseudos(visibility) {
   var me = myPseudo();
   var out = [], seen = {};
   function add(p) {
@@ -3678,11 +3680,15 @@ function storyAudiencePseudos() {
     out.push(p);
   }
   add(me);
-  friends().forEach(function (f) { add(f.pseudo); });
-  loadConvs().forEach(function (c) { add(c.pseudo); });
+  if (visibility === 'friends') {
+    friends().forEach(function (f) { add(f.pseudo); });
+  } else if (!visibility || visibility === 'legacy') {
+    friends().forEach(function (f) { add(f.pseudo); });
+    loadConvs().forEach(function (c) { add(c.pseudo); });
+  }
   return out;
 }
-async function publishStory(kindOrOpts, mime, data, dur, onProgress) {
+async function publishStory(kindOrOpts, mime, data, dur, onProgress, visibility) {
   var opts = (kindOrOpts && typeof kindOrOpts === 'object')
     ? kindOrOpts : null;
   var kind = opts ? opts.kind : kindOrOpts;
@@ -3690,6 +3696,8 @@ async function publishStory(kindOrOpts, mime, data, dur, onProgress) {
   data = opts ? (opts.data || opts.bytes) : data;
   dur = opts ? (opts.dur || 0) : (dur || 0);
   onProgress = opts ? opts.onProgress : onProgress;
+  visibility = (opts && opts.visibility) || visibility || 'friends';
+  if (['public','friends','private'].indexOf(visibility) < 0) visibility = 'friends';
   var me = myPseudo();
   if (!me) throw WifiError('Crée d\'abord ton pseudo.');
   if (kind !== 'photo' && kind !== 'video') {
@@ -3716,6 +3724,9 @@ async function publishStory(kindOrOpts, mime, data, dur, onProgress) {
       + ' (24 morceaux chiffrés maximum).');
   }
   var ownEntry = await assertOwnIdentityCurrent(true);
+  if (visibility === 'public') {
+    try { await publishSearchIndex(true); } catch (e) {}
+  }
   // Expirées nettoyées d'abord, plafond vérifié avant envoi.
   var active = await cleanupMyExpiredStories();
   if (active.length >= STORY_MAX_ACTIVE) {
@@ -3730,7 +3741,7 @@ async function publishStory(kindOrOpts, mime, data, dur, onProgress) {
   // Audience : résolution annuaire, introuvables ignorés,
   // appareils feat>=6 (mes appareils toujours inclus).
   var keys = {};
-  var audience = storyAudiencePseudos();
+  var audience = storyAudiencePseudos(visibility);
   for (var a = 0; a < audience.length; a++) {
     var recipient = audience[a];
     var devices = null, canonical = recipient;
@@ -3790,7 +3801,8 @@ async function publishStory(kindOrOpts, mime, data, dur, onProgress) {
   }
   var item = { id: id, kind: kind, mime: mime, date: date,
     exp: exp, chunks: chunks, bytes: data.length, dur: dur,
-    keys: keys };
+    visibility: visibility, keys: keys };
+  if (visibility === 'public') item.publicKey = b64(session);
   // Index : fusion avec relecture (autre appareil / course).
   for (var attempt = 0; attempt < 3; attempt++) {
     var index = await getJson('stories/' + me);
@@ -3828,7 +3840,17 @@ async function listStories() {
   if (!me) return [];
   await assertOwnIdentityCurrent(true);
   await cleanupMyExpiredStories();
-  var authors = storyAudiencePseudos();
+  var authors = storyAudiencePseudos('legacy');
+  try {
+    var find = await getJson('find/index');
+    var users = (find && Array.isArray(find.users)) ? find.users : [];
+    users.forEach(function (u) {
+      var pseudo = u && (u.p || u.pseudo || '');
+      if (pseudo && authors.indexOf(pseudo) < 0 && authors.length < 120) {
+        authors.push(pseudo);
+      }
+    });
+  } catch (e) {}
   var now = Date.now();
   var groups = [];
   for (var a = 0; a < authors.length; a++) {
@@ -3852,13 +3874,20 @@ async function listStories() {
     var items = (index && Array.isArray(index.items))
       ? index.items : [];
     var visible = items.filter(function (item) {
-      return validStoryItem(item, now) && !!myStoryKeyEntry(item);
+      if (!validStoryItem(item, now)) return false;
+      var vis = item.visibility || 'legacy';
+      if (vis === 'private' && owner !== me) return false;
+      if (vis === 'public' && item.publicKey) return true;
+      if (vis === 'friends' && owner !== me
+          && friendStateFor(owner) !== 'friend') return false;
+      return !!myStoryKeyEntry(item);
     }).map(function (item) {
       return { owner: owner, mine: owner === me, id: item.id,
         kind: item.kind, mime: item.mime, date: Number(item.date),
         exp: Number(item.exp), chunks: Number(item.chunks),
         bytes: Number(item.bytes), dur: Number(item.dur || 0),
-        keys: item.keys };
+        visibility: item.visibility || 'legacy',
+        publicKey: item.publicKey || '', keys: item.keys };
     }).sort(function (x, y) { return x.date - y.date; });
     if (visible.length) {
       groups.push({ owner: owner, mine: owner === me,
@@ -3905,7 +3934,15 @@ async function fetchStory(itemOrOwner, maybeId, onProgress) {
     throw WifiError('Cette story a expiré ou est invalide.');
   }
   var keyEntry = myStoryKeyEntry(item);
-  if (!keyEntry) {
+  var publicKey = item.visibility === 'public' ? (item.publicKey || '') : '';
+  if (item.visibility === 'private' && owner !== me) {
+    throw WifiError('Cette story est privée.');
+  }
+  if (item.visibility === 'friends' && owner !== me
+      && friendStateFor(owner) !== 'friend') {
+    throw WifiError('Cette story est réservée aux amis.');
+  }
+  if (!keyEntry && !publicKey) {
     throw WifiError('Cette story n\'a pas été chiffrée pour cet appareil.');
   }
   // Clés publiques de l'auteur (signature + ouverture de la
@@ -3932,7 +3969,11 @@ async function fetchStory(itemOrOwner, maybeId, onProgress) {
     throw WifiError('Auteur de la story introuvable.');
   }
   var session = null, lastErr = null;
-  for (var d = 0; d < authorDevices.length && !session; d++) {
+  if (!keyEntry && publicKey) {
+    var pubSession = unb64(publicKey);
+    if (pubSession.length === 64) session = pubSession;
+  }
+  for (var d = 0; keyEntry && d < authorDevices.length && !session; d++) {
     try {
       var opened = await open(keyEntry, identity().priv,
         authorDevices[d].pub,

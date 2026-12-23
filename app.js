@@ -549,8 +549,32 @@
       video.src = url;
     });
   }
+  function storyAudienceChoice() {
+    return new Promise(function (resolve) {
+      var overlay = $('storyAudienceOverlay');
+      function done(value) {
+        overlay.classList.add('hidden');
+        Array.prototype.forEach.call(
+          overlay.querySelectorAll('[data-story-audience]'),
+          function (btn) { btn.onclick = null; });
+        $('storyAudienceCancel').onclick = null;
+        resolve(value);
+      }
+      Array.prototype.forEach.call(
+        overlay.querySelectorAll('[data-story-audience]'),
+        function (btn) {
+          btn.onclick = function () {
+            done(btn.getAttribute('data-story-audience'));
+          };
+        });
+      $('storyAudienceCancel').onclick = function () { done(null); };
+      overlay.classList.remove('hidden');
+    });
+  }
   async function doStoryChosen(file) {
     if (!file || storyPublishing) return;
+    var visibility = await storyAudienceChoice();
+    if (!visibility) return;
     var isVideo = (file.type && file.type.indexOf('video/') === 0)
       || /\.(mp4|mov)$/i.test(file.name || '');
     storyPublishing = true;
@@ -590,7 +614,7 @@
         function (done, total) {
           $('storiesStatus').textContent =
             'Publication… ' + done + '/' + total + ' morceaux';
-        });
+        }, visibility);
       toast('Story publiée pour 24 h.'
         + (mime === 'video/quicktime'
           ? ' MOV : elle peut ne pas se lire sur Android.' : ''));
@@ -2875,6 +2899,17 @@ client.markSent(openPseudo, id);
     $('contactPhone').textContent = phone
       ? 'Numéro : ' + PM.formatPhone(phone) : '';
     $('contactPhone').classList.toggle('hidden', !phone);
+    var state = client.friendStateFor(pseudo);
+    var blocked = client.isBlocked && client.isBlocked(pseudo);
+    var friendBtn = $('contactFriendBtn');
+    friendBtn.textContent = blocked ? 'Bloqué'
+      : state === 'friend' ? 'Amis'
+      : state === 'outgoing' ? 'Ajouté'
+      : state === 'incoming' ? 'Accepter' : 'Ajouter';
+    friendBtn.classList.toggle('secondary',
+      blocked || state === 'friend' || state === 'outgoing');
+    friendBtn.setAttribute('aria-label',
+      'État ami : ' + friendBtn.textContent);
   }
   function openContactSheet() {
     if (!openPseudo) return;
@@ -2921,6 +2956,31 @@ client.markSent(openPseudo, id);
   $('infoBtn').addEventListener('click', openContactSheet);
   $('chatIdentity').addEventListener('click', openContactSheet);
   $('contactClose').addEventListener('click', closeContactSheet);
+  $('contactFriendBtn').addEventListener('click', async function () {
+    if (!contactSheetPseudo) return;
+    var pseudo = contactSheetPseudo;
+    var state = client.friendStateFor(pseudo);
+    if (state === 'friend') { toast('Vous êtes déjà amis.'); return; }
+    if (client.isBlocked && client.isBlocked(pseudo)) {
+      toast('Cette personne est bloquée.'); return;
+    }
+    busy(true);
+    try {
+      if (state === 'incoming') {
+        await client.respondFriendRequest(pseudo, true);
+        toast(displayId(pseudo) + ' est maintenant ton ami.');
+      } else if (state === 'outgoing') {
+        await client.cancelFriendRequest(pseudo);
+        toast('Demande à ' + displayId(pseudo) + ' annulée.');
+      } else {
+        await client.sendFriendRequest(pseudo);
+        toast('Demande envoyée à ' + displayId(pseudo) + '.');
+      }
+      renderContactSheet();
+      renderFriends();
+    } catch (e) { toast(e.message); }
+    busy(false);
+  });
   $('contactOverlay').addEventListener('click', function (e) {
     if (e.target === $('contactOverlay')) closeContactSheet();
   });
