@@ -2938,7 +2938,9 @@ var devices = devicesFromEntry(entry);
         var last = parseInt(storage.get('pm_find_index_at') || '0', 10);
         if (!force && Date.now() - last < 24 * 60 * 60 * 1000) return;
         for (var attempt = 0; attempt < 3; attempt++) {
-          var index = await getJson('find/index');
+          var index = null;
+          try { index = await getJson('find/index'); } catch (e9) {}
+          if (!index) index = await getPrimaryJson('find/index');
           var users = (index && index.users) || [];
           var byPseudo = {};
           var cutoff = Date.now() - 180 * 24 * 60 * 60 * 1000;
@@ -2956,7 +2958,7 @@ var devices = devicesFromEntry(entry);
           }).sort(function (a, b) { return (b.at || 0) - (a.at || 0); })
             .slice(0, 200);
           await putPrimaryJson('find/index', { v: 1, users: list });
-          var verify = await getJson('find/index');
+          var verify = await getPrimaryJson('find/index');
           var present = verify && (verify.users || []).some(function (u) {
             return u && u.p === me;
           });
@@ -3259,31 +3261,80 @@ var devices = devicesFromEntry(entry);
       }
       return true;
     }
+    async function addSearchIndexUser(pseudo, name) {
+      for (var attempt = 0; attempt < 3; attempt++) {
+        var index = null;
+        try { index = await getJson('find/index', true); } catch (e) {}
+        if (!index) index = await getPrimaryJson('find/index');
+        var byPseudo = {};
+        ((index && index.users) || []).forEach(function (u) {
+          var pp = normalizeIdentifier((u && u.p) || '');
+          if (pp) byPseudo[pp] = u;
+        });
+        byPseudo[pseudo] = { p: pseudo, n: cleanDisplayName(name),
+          at: Date.now() };
+        var list = Object.keys(byPseudo).map(function (pp) {
+          return byPseudo[pp];
+        }).sort(function (a, b) { return (b.at || 0) - (a.at || 0); })
+          .slice(0, 200);
+        await putPrimaryJson('find/index', { v: 1, users: list });
+        var verify = await getPrimaryJson('find/index');
+        if (verify && (verify.users || []).some(function (u) {
+          return u && normalizeIdentifier(u.p || '') === pseudo;
+        })) return true;
+      }
+      return false;
+    }
     async function adminListUsers() {
       if (!isAdminAccount()) throw WifiError('Compte administrateur indisponible.');
-      var seen = {}, pseudos = [ADMIN_PSEUDO];
-      seen[ADMIN_PSEUDO] = true;
+      var byPseudo = {};
+      function remember(u) {
+        var pp = normalizeIdentifier((u && u.pseudo) || '');
+        if (!pp || (u && (u.removed || u.aliasTo || u.movedTo))) return;
+        var old = byPseudo[pp] || {};
+        byPseudo[pp] = {
+          pseudo: pp,
+          name: cleanDisplayName(u.name) || old.name || '',
+          created: u.created || old.created || 0,
+          test: !!(u.test || old.test), moved: false,
+          adminCreated: !!(u.adminCreated || old.adminCreated)
+        };
+      }
+      // Source principale : annuaire complet du serveur depuis le
+      // debut, y compris comptes jamais publies dans find/index
+      // et utilisateurs crees par l'admin avant ce correctif.
+      try {
+        var all = await getPrimaryJson('admin/users');
+        ((all && all.users) || []).forEach(remember);
+      } catch (e) {}
+      // Fusion ancien index (comptes pas encore migres) + connus.
+      var candidates = [ADMIN_PSEUDO];
       try {
         var index = await getJson('find/index', true);
         ((index && index.users) || []).forEach(function (u) {
           var pp = normalizeIdentifier((u && u.p) || '');
-          if (pp && !seen[pp]) { seen[pp] = true; pseudos.push(pp); }
+          if (pp) { candidates.push(pp); remember({ pseudo: pp, name: u.n }); }
         });
       } catch (e) {}
-      friends().forEach(function (f) {
-        if (!seen[f.pseudo]) { seen[f.pseudo] = true; pseudos.push(f.pseudo); }
-      });
-      var out = [];
-      for (var i = 0; i < pseudos.length; i++) {
-        var pp = pseudos[i], e = null;
-        try { e = await getJson('dir/' + pp, true); } catch (err) { continue; }
-        if (!e || e.removed || e.aliasTo) continue;
-        out.push({
-          pseudo: pp, name: cleanDisplayName(e.name),
-          created: e.created || 0, test: !!e.test,
-          moved: !!e.movedTo, adminCreated: !!e.adminCreated
-        });
+      friends().forEach(function (f) { candidates.push(f.pseudo); });
+      loadConvs().forEach(function (c) { candidates.push(c.pseudo); });
+      var seen = {};
+      for (var i = 0; i < candidates.length; i++) {
+        var pp = normalizeIdentifier(candidates[i]);
+        if (!pp || seen[pp]) continue;
+        seen[pp] = true;
+        if (byPseudo[pp] && byPseudo[pp].created) continue;
+        try {
+          var e = await getJson('dir/' + pp, true);
+          if (e && !e.removed && !e.aliasTo && !e.movedTo) {
+            remember({ pseudo: pp, name: e.name, created: e.created,
+              test: e.test, adminCreated: e.adminCreated });
+          } else delete byPseudo[pp];
+        } catch (err) {}
       }
+      var out = Object.keys(byPseudo).map(function (pp) {
+        return byPseudo[pp];
+      });
       out.sort(function (a, b) {
         if (a.pseudo === ADMIN_PSEUDO) return -1;
         if (b.pseudo === ADMIN_PSEUDO) return 1;
@@ -3333,6 +3384,7 @@ var devices = devicesFromEntry(entry);
         if (migrationUnknown) await putPrimaryJson('inbox/' + pseudo, { v: 1, msgs: [] });
         else await putJson('inbox/' + pseudo, { v: 1, msgs: [] }, true);
       } catch (e) {}
+      try { await addSearchIndexUser(pseudo, name); } catch (e) {}
       return pseudo;
     }
     async function adminDeleteUser(rawPseudo) {

@@ -2956,9 +2956,7 @@ client.markSent(openPseudo, id);
     busy(true);
     try {
       var users = await client.adminListUsers();
-      $('adminStatus').textContent = users.length
-        + ' utilisateur(s) dans l\'index de recherche du serveur. '
-        + 'Un compte jamais publié dans l\'index peut ne pas apparaître.';
+      $('adminStatus').textContent = users.length + ' utilisateur(s) sur le serveur.';
       $('adminUsers').innerHTML = users.map(function (u) {
         var label = '@' + u.pseudo
           + (u.name ? ' · ' + u.name : '')
