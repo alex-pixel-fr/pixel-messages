@@ -8,16 +8,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Deployer Messages v30
+      - name: Deployer Messages v31
         run: |
-          unzip -q -o pixel-messages-site-v30.zip -d _extract
+          unzip -q -o pixel-messages-site-v31.zip -d _extract
           rm -rf _extract/.github/workflows _extract/*/.github/workflows
           count=$(find _extract -mindepth 1 -maxdepth 1 | wc -l)
           first=$(find _extract -mindepth 1 -maxdepth 1 | head -1)
           if [ "$count" -eq 1 ] && [ -d "$first" ]; then cp -a "$first"/. .; else cp -a _extract/. .; fi
-          rm -rf _extract pixel-messages-site-v30.zip
+          rm -rf _extract pixel-messages-site-v31.zip
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git add -A
-          git commit -m 'Deployer Messages site v30'
+          git commit -m 'Deployer Messages site v31'
           git push
